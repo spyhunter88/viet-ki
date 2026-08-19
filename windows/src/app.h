@@ -10,8 +10,11 @@
 #include <string>
 #include <vector>
 
+#include <memory>
+
 #include "vietki/engine.h"
 #include "vietki/gaming.h"
+#include "vietki/macro.h"
 
 namespace vietki::win {
 
@@ -52,7 +55,15 @@ struct AppConfig {
     // Phase 6 section 7: local-only typing stats (word counts, WPM, backspace
     // ratio). Off by default; collected data lives in its own file next to
     // config.ini, never here and never sent anywhere (see typing_stats.h).
+    // "Gõ tắt": expand an abbreviation when the word ends ("vk" + Space ->
+    // "vũ khí"). The table itself lives in macro.txt next to config.ini and
+    // ships empty, so this defaulting to on cannot surprise anyone.
+    bool macroEnabled = true;
     bool typingStats = false;
+    // Keyboard heat map: a per-key press tally, kept in heatmap.dat. Independent
+    // of typingStats and stored separately — one counts the words you wrote, the
+    // other the keys you pressed, so enabling either must not drag in the other.
+    bool keyHeatmap = false;
     bool autostart = false;
     // When autostart is on, launch elevated via a "highest privileges" logon task
     // instead of the HKCU Run value, so VietKi can drive admin/anti-cheat windows
@@ -81,8 +92,25 @@ struct AppConfig {
     std::vector<std::wstring> excludedProcesses = {
         L"devenv.exe", L"Code.exe", L"WindowsTerminal.exe", L"cmd.exe",
         L"powershell.exe"};
+    // Browser address bars need selection-replace to swallow inline autocomplete;
+    // the modern Windows 11 Notepad (WinUI/TSF "web-style" editor) needs it for a
+    // different reason — its async text stack drops the plain Backspace relative to
+    // the following Unicode insert, so "as"->"á" corrupts to "ss" and "được"->
+    // "uược" on the racy plain path. Shift+Left select-and-type-over avoids the
+    // race (Notepad honors a real selection, unlike web contenteditable). It is not
+    // a Chromium browser, so omniboxDetect stays false and it always takes the
+    // selection-replace branch (see selectionReplace() in hook.cpp).
     std::vector<std::wstring> autocompleteProcesses = {
-        L"chrome.exe", L"msedge.exe", L"firefox.exe"};
+        L"chrome.exe", L"msedge.exe", L"firefox.exe", L"notepad.exe"};
+    // Modern web/contenteditable apps (new Outlook, new Teams, WhatsApp Desktop)
+    // whose async input stacks corrupt BOTH the plain-Backspace and the Shift+Left
+    // selection-replace inject paths. For these, VietKi types plain ASCII natively
+    // and applies only the diacritic TRANSFORMS through CF_UNICODETEXT + Ctrl+V (the
+    // same coalesced clipboard-paste path Gaming Mode uses), which sidesteps the
+    // synthetic-edit race. Independent of autocompleteFix; takes precedence over
+    // selection-replace when an app happens to be in both lists (see hook.cpp).
+    std::vector<std::wstring> pasteCompatProcesses = {
+        L"olk.exe", L"ms-teams.exe", L"whatsapp.exe"};
 
     // --- Phase 5: Gaming Mode -------------------------------------------------
     GamingPolicy gamingPolicy = GamingPolicy::Disabled;
@@ -151,6 +179,7 @@ struct AppState {
     HWND currentWindow = nullptr;    // Phase 4 E.3: foreground top-level window
     bool useAutocompleteFix = false; // foreground app needs selection-replace
     bool omniboxDetect = false;     // Chromium browser: refine fix by focused control
+    bool usePasteCompat = false;    // foreground app needs clipboard-paste injection
     bool currentModeVN = true;      // resolved Vietnamese state for currentApp
     IconState currentIcon = IconState::V;
     // Per-app override, keyed by .exe name. RAM-only, never persisted (D.2).
@@ -172,6 +201,15 @@ constexpr wchar_t kAutostartArg[] = L"--autostart";
 std::wstring configPath();
 void loadConfig(AppConfig& cfg);
 void saveConfig(const AppConfig& cfg);
+
+// "Gõ tắt" table. Kept in its own UTF-8 file next to config.ini rather than
+// inside it: the table is hand-edited, shared between users, and can run to
+// hundreds of lines, while saveConfig() rewrites the whole of config.ini on
+// every settings change.
+std::wstring macroPath();
+// Never returns null; a missing or unreadable file yields an empty table.
+std::shared_ptr<vietki::MacroTable> loadMacros();
+bool saveMacros(const vietki::MacroTable& table);
 // Point/clear the non-elevated HKCU Run logon value at the current VietKi.exe.
 void applyAutostart(bool enable);
 // Reconcile both logon mechanisms (HKCU Run + the elevated "highest privileges"
@@ -271,6 +309,8 @@ void playExcludedToggleSound(bool forceVietnameseNow);
 // --- Phase 5: Gaming Mode helpers (main.cpp) -------------------------------
 bool isGamingApp(const std::wstring& app);       // membership in Gaming Apps
 bool isGamingPasteApp(const std::wstring& app);  // per-game Unicode paste opt-in
+// Membership in the modern web-app clipboard-paste compatibility list (main.cpp).
+bool isPasteCompatApp(const std::wstring& app);
 bool gamingAppliesTo(const std::wstring& app);   // policy != Disabled && gaming app
 // Whether the "toggle V-/V+ for current app" action applies to this app, given
 // both Excluded Apps and the Gaming policy (F.1). Gaming apps in TemporaryTrigger

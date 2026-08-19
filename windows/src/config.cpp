@@ -263,6 +263,44 @@ bool isValidConfig(const std::string& text) {
 
 std::wstring configPath() { return exeDir() + L"\\config.ini"; }
 
+std::wstring macroPath() { return exeDir() + L"\\macro.txt"; }
+
+std::shared_ptr<vietki::MacroTable> loadMacros() {
+    auto table = std::make_shared<vietki::MacroTable>();
+    std::ifstream in(macroPath(), std::ios::binary);
+    if (!in) return table; // no file yet: an empty table, so nothing expands
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    *table = vietki::parseMacroFile(buf.str());
+    return table;
+}
+
+bool saveMacros(const vietki::MacroTable& table) {
+    // Write a temporary file and replace the target, so a crash mid-write cannot
+    // leave the user with a truncated or empty table.
+    const std::wstring target = macroPath();
+    const std::wstring tmp = target + L".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) return false;
+        f << vietki::serializeMacroFile(table);
+        f.flush();
+        if (!f) { // disk full, quota, ...
+            f.close();
+            DeleteFileW(tmp.c_str());
+            return false;
+        }
+    } // close before replacing
+    // std::rename fails when the destination exists on Windows; MoveFileEx with
+    // REPLACE_EXISTING is the atomic replace.
+    if (!MoveFileExW(tmp.c_str(), target.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
 void loadConfig(AppConfig& cfg) {
     // Resolve the layout-dependent default trigger up front so both the no-file
     // path and any config missing the trigger fields get a valid binding (H.1).
@@ -306,6 +344,7 @@ void loadConfig(AppConfig& cfg) {
     bool sawAutocompleteSection = false;
     bool sawGamingSection = false;
     bool sawGamingPasteSection = false;
+    bool sawPasteCompatSection = false;
     // Phase 5 H.2: migrate experimental config keys when gamingPolicy is absent.
     bool sawGamingPolicy = false;
     bool legacyTemp = false;
@@ -331,6 +370,9 @@ void loadConfig(AppConfig& cfg) {
             } else if (section == L"ungdunggamepaste") {
                 cfg.gamingPasteProcesses.clear();
                 sawGamingPasteSection = true;
+            } else if (section == L"ungdungdanclipboard") {
+                cfg.pasteCompatProcesses.clear();
+                sawPasteCompatSection = true;
             }
             continue;
         }
@@ -356,8 +398,12 @@ void loadConfig(AppConfig& cfg) {
                 cfg.restoreAfterSpace = parseBool(value, cfg.restoreAfterSpace);
             else if (keyLower == L"fixwholeword" || keyLower == L"fix_whole_word")
                 cfg.fixWholeWord = parseBool(value, cfg.fixWholeWord);
+            else if (keyLower == L"macroenabled" || keyLower == L"macro_enabled")
+                cfg.macroEnabled = parseBool(value, cfg.macroEnabled);
             else if (keyLower == L"typingstats" || keyLower == L"typing_stats")
                 cfg.typingStats = parseBool(value, cfg.typingStats);
+            else if (keyLower == L"keyheatmap" || keyLower == L"key_heatmap")
+                cfg.keyHeatmap = parseBool(value, cfg.keyHeatmap);
             else if (keyLower == L"autostart")
                 cfg.autostart = parseBool(value, cfg.autostart);
             else if (keyLower == L"autostartadmin")
@@ -437,6 +483,8 @@ void loadConfig(AppConfig& cfg) {
             if (sawGamingSection) cfg.gamingProcesses.push_back(key);
         } else if (section == L"ungdunggamepaste") {
             if (sawGamingPasteSection) cfg.gamingPasteProcesses.push_back(key);
+        } else if (section == L"ungdungdanclipboard") {
+            if (sawPasteCompatSection) cfg.pasteCompatProcesses.push_back(key);
         }
     }
 
@@ -480,9 +528,15 @@ void saveConfig(const AppConfig& cfg) {
     out << "; Fix whole-word completely: order-independent ươ pairing + keep\n";
     out << "; composing across a Backspace. Auto-off for a word after >1 Backspace.\n";
     out << "fix_whole_word=" << boolText(cfg.fixWholeWord) << "\n";
+    out << "; Gõ tắt: expand an abbreviation when a word ends (\"vk\" -> \"vũ khí\").\n";
+    out << "; The table itself is macro.txt next to this file, and ships empty.\n";
+    out << "macro_enabled=" << boolText(cfg.macroEnabled) << "\n";
     out << "; Local-only typing stats (word counts, WPM, backspace ratio). See\n";
     out << "; typing_stats.dat next to this file; never sent anywhere.\n";
     out << "typing_stats=" << boolText(cfg.typingStats) << "\n";
+    out << "; Local-only keyboard heat map (per-key press tally). Kept in\n";
+    out << "; heatmap.dat, separate from typing_stats.dat; never sent anywhere.\n";
+    out << "key_heatmap=" << boolText(cfg.keyHeatmap) << "\n";
     out << "; Start VietKi with Windows.\n";
     out << "autostart=" << boolText(cfg.autostart) << "\n";
     out << "autostartadmin=" << boolText(cfg.autostartAdmin) << "\n";
@@ -544,6 +598,13 @@ void saveConfig(const AppConfig& cfg) {
     out << "; Games that receive composed text through CF_UNICODETEXT + Ctrl+V.\n";
     out << "; Opt in only when direct Unicode keystrokes display as '?'.\n";
     writeList(out, cfg.gamingPasteProcesses);
+    out << "\n";
+
+    out << "[UngDungDanClipboard]\n";
+    out << "; Modern web/contenteditable apps (new Outlook, Teams, WhatsApp) that\n";
+    out << "; mishandle synthetic Backspace/selection edits. VietKi types plain ASCII\n";
+    out << "; natively and applies only diacritics via CF_UNICODETEXT + Ctrl+V.\n";
+    writeList(out, cfg.pasteCompatProcesses);
 
     std::ofstream f(configPath(), std::ios::binary | std::ios::trunc);
     f << out.str();

@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "app.h"
+#include "heatmap.h"
 #include "typing_stats.h"
 
 using namespace vietki;
@@ -280,9 +281,80 @@ bool isExcludedMember(const std::string &bundleId) {
   return false;
 }
 
+bool isAutocompleteMember(const std::string &bundleId) {
+  for (const auto &b : g_state.config.autocompleteBundles)
+    if (b == bundleId)
+      return true;
+  return false;
+}
+
 std::string configPath() {
   NSString *p = [supportDir() stringByAppendingPathComponent:@"config.ini"];
   return std::string(p.UTF8String);
+}
+
+std::string macroPath() {
+  NSString *p = [supportDir() stringByAppendingPathComponent:@"macro.txt"];
+  return std::string(p.UTF8String);
+}
+
+std::string keyHeatmapPath() {
+  NSString *p = [supportDir() stringByAppendingPathComponent:@"heatmap.dat"];
+  return std::string(p.UTF8String);
+}
+
+std::shared_ptr<vietki::MacroTable> loadMacros() {
+  auto table = std::make_shared<vietki::MacroTable>();
+  std::ifstream in(macroPath(), std::ios::binary);
+  if (!in) return table; // no file yet: an empty table, so nothing expands
+  std::ostringstream buf;
+  buf << in.rdbuf();
+  *table = vietki::parseMacroFile(buf.str());
+  return table;
+}
+
+// Build the engine Config from the app config plus the resolved per-app state.
+// Fields are assigned by name deliberately: Config has grown several trailing
+// options, and positional aggregate init silently defaults whatever it omits —
+// which is how a new option ends up ignoring the user's setting.
+Config engineConfig(bool modeVN) {
+  Config c;
+  c.method = g_state.config.method;
+  c.tone = g_state.config.tone;
+  c.enabled = modeVN;
+  c.spellCheck = g_state.config.spellCheck;
+  c.lockWordAfterCancel = g_state.config.lockWordAfterCancel;
+  c.restoreAfterSpace = g_state.config.restoreAfterSpace;
+  // NOTE: this shell has no fixWholeWord setting yet, so the core default
+  // (on) applies, matching the behaviour before this helper existed.
+  // "Gõ tắt" stays off in a Gaming App: an expansion in the middle of a match is
+  // a surprise the player cannot afford.
+  c.macroEnabled =
+      g_state.config.macroEnabled && !gamingAppliesTo(g_state.currentApp);
+  return c;
+}
+
+bool saveMacros(const vietki::MacroTable &table) {
+  // Write a temporary file and rename it over the target, so a crash mid-write
+  // cannot leave the user with a truncated or empty table.
+  const std::string target = macroPath();
+  const std::string tmp = target + ".tmp";
+  {
+    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    f << vietki::serializeMacroFile(table);
+    f.flush();
+    if (!f) { // disk full, quota, ...
+      f.close();
+      std::remove(tmp.c_str());
+      return false;
+    }
+  } // close before renaming
+  if (std::rename(tmp.c_str(), target.c_str()) != 0) {
+    std::remove(tmp.c_str());
+    return false;
+  }
+  return true;
 }
 
 Hotkey hotkeyFromString(const std::string &s) {
@@ -407,6 +479,8 @@ static bool loadLegacyJsonConfig(AppConfig &cfg) {
     cfg.lockWordAfterCancel = [d[@"lockWordAfterCancel"] boolValue];
   if (d[@"restoreAfterSpace"])
     cfg.restoreAfterSpace = [d[@"restoreAfterSpace"] boolValue];
+  if (d[@"macroEnabled"])
+    cfg.macroEnabled = [d[@"macroEnabled"] boolValue];
   if (d[@"autocompleteFix"])
     cfg.autocompleteFix = [d[@"autocompleteFix"] boolValue];
   if (d[@"soundOnGlobalToggle"])
@@ -492,7 +566,8 @@ static bool isValidConfig(const std::string &text) {
   if (lowerText.find("[caidat]") == std::string::npos &&
       lowerText.find("[settings]") == std::string::npos &&
       lowerText.find("[excludedbundles]") == std::string::npos &&
-      lowerText.find("[apploaitru]") == std::string::npos) {
+      lowerText.find("[apploaitru]") == std::string::npos &&
+      lowerText.find("[autocomplete]") == std::string::npos) {
     return false;
   }
 
@@ -591,6 +666,10 @@ void loadConfig(AppConfig &cfg) {
         cfg.lockWordAfterCancel = parseBool(value, cfg.lockWordAfterCancel);
       else if (keyLower == "restoreafterspace" || keyLower == "restore_after_space")
         cfg.restoreAfterSpace = parseBool(value, cfg.restoreAfterSpace);
+      else if (keyLower == "macroenabled" || keyLower == "macro_enabled")
+        cfg.macroEnabled = parseBool(value, cfg.macroEnabled);
+      else if (keyLower == "keyheatmap" || keyLower == "key_heatmap")
+        cfg.keyHeatmap = parseBool(value, cfg.keyHeatmap);
       else if (keyLower == "autostart")
         cfg.autostart = parseBool(value, cfg.autostart);
       else if (keyLower == "autocompletefix")
@@ -701,6 +780,12 @@ void saveConfig(const AppConfig &cfg) {
   out << "spellCheck=" << boolText(cfg.spellCheck) << "\n";
   out << "lockWordAfterCancel=" << boolText(cfg.lockWordAfterCancel) << "\n";
   out << "restore_after_space=" << boolText(cfg.restoreAfterSpace) << "\n";
+  // Gõ tắt: expand an abbreviation when a word ends. The table is macro.txt
+  // next to this file, and ships empty.
+  out << "macro_enabled=" << boolText(cfg.macroEnabled) << "\n";
+  // Local-only keyboard heat map (per-key press tally). Kept in heatmap.dat,
+  // separate from typing_stats.dat; never sent anywhere.
+  out << "key_heatmap=" << boolText(cfg.keyHeatmap) << "\n";
   out << "autostart=" << boolText(cfg.autostart) << "\n";
   out << "autocompleteFix=" << boolText(cfg.autocompleteFix) << "\n";
   out << "soundOnGlobalToggle=" << boolText(cfg.soundOnGlobalToggle) << "\n";
@@ -1000,10 +1085,10 @@ static IconState resolveIcon() {
     AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
   }
 
-  static Engine engine(Config{state().config.method, state().config.tone,
-                              state().config.enabled, state().config.spellCheck,
-                              state().config.lockWordAfterCancel,
-                              state().config.restoreAfterSpace});
+  static Engine engine(engineConfig(state().config.enabled));
+  // "Gõ tắt": the table is read once here. The Settings window reloads it after
+  // an edit; the engine only ever reads what it is handed.
+  engine.setMacros(loadMacros());
   state().engine = &engine;
 
   self.statusItem = [[NSStatusBar systemStatusBar]
@@ -1063,6 +1148,7 @@ static IconState resolveIcon() {
   [[NSWorkspace.sharedWorkspace notificationCenter] removeObserver:self];
   stopEventTap();
   vietki::mac::saveTypingStats(); // main thread, safe point for the one disk write
+  vietki::mac::saveKeyHeatmap();
 }
 
 @end
@@ -1075,11 +1161,8 @@ namespace vietki::mac {
 void applyResolvedState() {
   g_state.currentModeVN = resolveModeVN();
   g_state.currentIcon = resolveIcon();
-  if (g_state.engine)
-    g_state.engine->setConfig(Config{
-        g_state.config.method, g_state.config.tone, g_state.currentModeVN,
-        g_state.config.spellCheck, g_state.config.lockWordAfterCancel,
-        g_state.config.restoreAfterSpace});
+  g_state.useAutocompleteFix = g_state.config.autocompleteFix && isAutocompleteMember(g_state.currentApp);
+  if (g_state.engine) g_state.engine->setConfig(engineConfig(g_state.currentModeVN));
   
   if (!g_overlay) {
     g_overlay = [[GamingOverlayController alloc] init];

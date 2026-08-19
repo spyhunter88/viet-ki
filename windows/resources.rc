@@ -136,20 +136,72 @@ IDD_SETTINGS_STATS DIALOGEX 0, 0, 304, 238
 STYLE DS_CONTROL | DS_SHELLFONT | WS_CHILD
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
-    GROUPBOX        "Thống kê gõ phím", IDC_GRP_STATS_TOGGLE, 4, 0, 304, 46
+    GROUPBOX        "Thống kê gõ phím", IDC_GRP_STATS_TOGGLE, 4, 0, 304, 72
     AUTOCHECKBOX    "Bật thu thập thống kê gõ phím", IDC_CHECK_TYPINGSTATS, 11, 12, 220, 10
     LTEXT           "ⓘ", IDC_HELP_TYPINGSTATS, 279, 9, 18, 16, SS_NOTIFY | SS_CENTER
     LTEXT           "Chỉ lưu trên máy, không gửi đi đâu. Tắt = không thu thập, không ghi tệp.", IDC_DESC_TYPINGSTATS, 21, 24, 276, 18
-    GROUPBOX        "Tổng quan", IDC_GRP_STATS_SUMMARY, 4, 50, 304, 54
-    LTEXT           "", IDC_STATS_SUMMARY, 11, 62, 290, 38
-    GROUPBOX        "Từ hay gõ nhất", IDC_GRP_STATS_WORDS, 4, 108, 304, 96
-    CONTROL         "", IDC_LIST_TOPWORDS, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 11, 120, 292, 76
+    AUTOCHECKBOX    "Bật bản đồ nhiệt bàn phím", IDC_CHECK_HEATMAP, 11, 46, 220, 10
+    LTEXT           "ⓘ", IDC_HELP_HEATMAP, 279, 43, 18, 16, SS_NOTIFY | SS_CENTER
+    LTEXT           "Đếm số lần bấm từng phím, lưu riêng ở heatmap.dat.", IDC_DESC_HEATMAP, 21, 58, 276, 10
+    GROUPBOX        "Tổng quan", IDC_GRP_STATS_SUMMARY, 4, 76, 304, 54
+    LTEXT           "", IDC_STATS_SUMMARY, 11, 88, 290, 38
+    GROUPBOX        "Từ hay gõ nhất", IDC_GRP_STATS_WORDS, 4, 134, 304, 72
+    CONTROL         "", IDC_LIST_TOPWORDS, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 11, 146, 292, 52
     PUSHBUTTON      "Xoá toàn bộ dữ liệu", IDC_BTN_CLEAR_STATS, 11, 210, 120, 16
+    PUSHBUTTON      "Xem bản đồ nhiệt…", IDC_BTN_HEATMAP_VIEW, 137, 210, 120, 16
+END
+
+// The keyboard needs more width and height than the tab page has left, so the
+// heat map gets its own window rather than a cramped corner of the tab.
+IDD_HEATMAP DIALOGEX 0, 0, 420, 220
+STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "VietKi — Bản đồ nhiệt bàn phím"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    CONTROL         "", IDC_HEATMAP_CANVAS, "Static", SS_OWNERDRAW, 8, 8, 404, 128
+    LTEXT           "", IDC_HEATMAP_SUMMARY, 8, 144, 404, 10
+    LTEXT           "Màu càng đậm là phím bấm càng nhiều, thang màu theo logarit nên phím ít dùng vẫn phân biệt được. Chỉ đếm phím bạn tự bấm: phím VietKi tự gửi khi thay chữ tiếng Việt (Backspace, chữ mới) không được tính, và giữ một phím cho nó tự lặp cũng chỉ tính một lần. Không hiện Shift/Ctrl/Alt vì VietKi không đếm chúng.", IDC_HEATMAP_LEGEND, 8, 158, 404, 30
+    PUSHBUTTON      "Xoá dữ liệu bản đồ nhiệt", IDC_BTN_HEATMAP_CLEAR, 8, 196, 130, 16
+    DEFPUSHBUTTON   "Đóng", IDCANCEL, 362, 196, 50, 16
+END
+
+// "Gõ tắt": a thin editor over macro.txt. The list is the whole feature, so it
+// gets most of the page; the checkbox above only gates expansion.
+IDD_SETTINGS_MACRO DIALOGEX 0, 0, 304, 238
+STYLE DS_CONTROL | DS_SHELLFONT | WS_CHILD
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    GROUPBOX        "Gõ tắt", IDC_GRP_MACRO_TOGGLE, 4, 0, 304, 46
+    AUTOCHECKBOX    "Bật gõ tắt", IDC_CHECK_MACRO, 11, 12, 220, 10
+    LTEXT           "ⓘ", IDC_HELP_MACRO, 279, 9, 18, 16, SS_NOTIFY | SS_CENTER
+    LTEXT           "Gõ khoá rồi dấu cách (hoặc dấu câu, Tab, Enter) để bung. Bấm Backspace ngay sau đó để hoàn tác.", IDC_DESC_MACRO, 21, 24, 276, 18
+    GROUPBOX        "Danh sách gõ tắt", IDC_GRP_MACRO_LIST, 4, 50, 304, 172
+    CONTROL         "", IDC_LIST_MACRO, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 11, 62, 292, 118
+    PUSHBUTTON      "Thêm…", IDC_BTN_MACRO_ADD, 11, 184, 54, 16
+    PUSHBUTTON      "Sửa…", IDC_BTN_MACRO_EDIT, 69, 184, 54, 16
+    PUSHBUTTON      "Xoá", IDC_BTN_MACRO_REMOVE, 127, 184, 54, 16
+    PUSHBUTTON      "Nhập tệp…", IDC_BTN_MACRO_IMPORT, 189, 184, 56, 16
+    PUSHBUTTON      "Xuất tệp…", IDC_BTN_MACRO_EXPORT, 249, 184, 54, 16
+    LTEXT           "", IDC_MACRO_PATH, 11, 204, 292, 10
+END
+
+IDD_MACRO_EDIT DIALOGEX 0, 0, 268, 118
+STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Mục gõ tắt"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "Khoá (không chứa dấu cách):", IDC_MACRO_KEY_LABEL, 10, 9, 140, 10
+    EDITTEXT        IDC_MACRO_KEY, 10, 21, 110, 14, ES_AUTOHSCROLL
+    LTEXT           "Nội dung thay thế:", IDC_MACRO_VALUE_LABEL, 10, 42, 140, 10
+    EDITTEXT        IDC_MACRO_VALUE, 10, 54, 248, 14, ES_AUTOHSCROLL
+    LTEXT           "Khoá không phân biệt hoa/thường. Cách gõ khoá quyết định chữ hoa của kết quả: vk → vũ khí, Vk → Vũ khí, VK → VŨ KHÍ.", IDC_MACRO_EDIT_HINT, 10, 72, 248, 20
+    DEFPUSHBUTTON   "OK", IDOK, 154, 96, 50, 16
+    PUSHBUTTON      "Huỷ", IDCANCEL, 208, 96, 50, 16
 END
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,6,1,0
- PRODUCTVERSION 0,6,1,0
+ FILEVERSION 0,6,2,0
+ PRODUCTVERSION 0,6,2,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -162,11 +214,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "VietKi"
             VALUE "FileDescription", "VietKi Vietnamese input method"
-            VALUE "FileVersion", "0.6.1.0"
+            VALUE "FileVersion", "0.6.2.0"
             VALUE "InternalName", "VietKi"
             VALUE "OriginalFilename", "VietKi.exe"
             VALUE "ProductName", "VietKi"
-            VALUE "ProductVersion", "0.6.1.0"
+            VALUE "ProductVersion", "0.6.2.0"
         END
     END
     BLOCK "VarFileInfo"

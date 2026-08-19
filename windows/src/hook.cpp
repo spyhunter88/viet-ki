@@ -2,6 +2,7 @@
 // thread, so it stays light: a snapshot of config lives in AppState and the
 // engine call + SendInput happen inline.
 #include "app.h"
+#include "heatmap.h"
 #include "typing_stats.h"
 
 #include <commctrl.h> // HOTKEYF_* modifier flags
@@ -32,6 +33,20 @@ bool selectionReplace(const AppState& st) {
     if (!st.useAutocompleteFix) return false;
     if (st.omniboxDetect) return omniboxFocused();
     return true; // non-Chromium browser (e.g. Firefox): keep legacy behavior
+}
+
+// Execute the text part of a KeyResult, if it has one.
+//
+// "Inject something" and "swallow the original key" are two independent
+// decisions. For an ordinary composed key they always coincide, but a "gõ tắt"
+// expansion has to replace the abbreviation *and* let the word-break key
+// through, so the two cannot be folded into one `if (r.swallow)` test.
+// Callers must have already flushed any deferred paste (resetPasteBaseline())
+// before getting here, so the engine and the screen agree.
+void executeInject(const AppState& st, bool pasteMode, const KeyResult& r) {
+    if (r.backspaces == 0 && r.commit.empty()) return;
+    if (pasteMode && injectResultPaste(r.backspaces, r.commit)) return;
+    injectResult(r.backspaces, r.commit, selectionReplace(st));
 }
 
 bool g_overrideHeld = false;       // de-bounce auto-repeat of the override hotkey
@@ -106,6 +121,25 @@ bool isWordBreakKey(DWORD vk, bool shift) {
     return false;
 }
 
+// The subset of isWordBreakKey() that actually *finishes* a word: the key adds
+// text after it rather than merely moving the caret. Only these may expand a
+// "gõ tắt" abbreviation. An arrow key, Home/End, Escape or Delete also ends the
+// composition, but rewriting the word underneath a caret move would be a
+// surprise — and with Delete/Insert the text around us is shifting anyway.
+bool endsWord(DWORD vk, bool shift) {
+    switch (vk) {
+        case VK_TAB: case VK_RETURN:
+        case VK_OEM_1: case VK_OEM_2: case VK_OEM_3: case VK_OEM_4:
+        case VK_OEM_5: case VK_OEM_6: case VK_OEM_7: case VK_OEM_PLUS:
+        case VK_OEM_MINUS: case VK_OEM_COMMA: case VK_OEM_PERIOD:
+            return true;
+        default:
+            break;
+    }
+    if (vk >= '0' && vk <= '9' && shift) return true;
+    return false;
+}
+
 // Phase 5: the physical trigger key is currently held, used to tell a real
 // second tap from key auto-repeat (D.3). LL hooks carry no repeat flag.
 bool g_gamingTriggerDown = false;
@@ -121,6 +155,25 @@ LRESULT CALLBACK proc(int nCode, WPARAM wParam, LPARAM lParam) {
     const bool keyDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
     const bool keyUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
     const DWORD vk = p->vkCode;
+
+    // Heat-map auto-repeat gate. An LL hook carries no repeat flag, so a held key
+    // arrives as a stream of WM_KEYDOWN and one press-and-hold would tally dozens
+    // of presses. Holding Backspace to wipe a word was the worst case: it made
+    // Backspace look like the busiest key on the board, which reads exactly like
+    // the heat map were counting the Backspaces VietKi itself sends when it
+    // replaces a Vietnamese word (it never does — those are LLKHF_INJECTED and the
+    // gate above already dropped them). Tracked here, above every early return,
+    // so a swallowed key-up still clears the held state.
+    static bool s_keyHeld[256];
+    bool autoRepeat = false;
+    if (vk < 256) {
+        if (keyDown) {
+            autoRepeat = s_keyHeld[vk];
+            s_keyHeld[vk] = true;
+        } else if (keyUp) {
+            s_keyHeld[vk] = false;
+        }
+    }
 
     AppState& st = state();
 
@@ -208,8 +261,12 @@ LRESULT CALLBACK proc(int nCode, WPARAM wParam, LPARAM lParam) {
     // mangled by the game, so they type natively — instant, no clipboard. Every
     // boundary below that resets the engine must first flush deferred diacritics
     // so the on-screen text matches the engine before the boundary key passes.
-    const bool pasteMode = gamingAppliesTo(st.currentApp) &&
-                           isGamingPasteApp(st.currentApp);
+    // Clipboard-paste injection applies to gaming paste apps and to the modern
+    // web-app compatibility list; it takes precedence over selection-replace when
+    // an app is in both (the paste branch below returns before injectResult).
+    const bool pasteMode = (gamingAppliesTo(st.currentApp) &&
+                            isGamingPasteApp(st.currentApp)) ||
+                           st.usePasteCompat;
 
     // Phase 4 E.2: an editing/navigation shortcut (Ctrl/Alt/Win + key, e.g.
     // Ctrl+A/C/V/X/Z/Y) can move the caret or change the text out from under us,
@@ -223,30 +280,61 @@ LRESULT CALLBACK proc(int nCode, WPARAM wParam, LPARAM lParam) {
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
+    // Heat map: count the key now that we know it is real typing — past the
+    // injected-event gate at the top of this function (so nothing VietKi sends
+    // itself is ever counted), past the modifier filter, past every hotkey, and
+    // past the shortcut-chord check, so Ctrl+C never shows up as having typed "C".
+    // Auto-repeat counts once, not once per repeat tick. One array increment.
+    if (st.config.keyHeatmap && !autoRepeat) recordKeyPress(vk);
+
     if (vk == VK_BACK) {
         if (st.config.typingStats) recordBackspace();
         if (pasteMode) resetPasteBaseline(); // flush deferred diacritics first
         KeyResult r = eng->onBackspace();
-        if (r.swallow) {
-            injectResult(r.backspaces, r.commit, selectionReplace(st));
-            return 1; // swallow original Backspace
-        }
+        // Normally nothing is injected here and the app deletes the glyph itself.
+        // A "gõ tắt" undo is the exception: it rewrites the expansion back into
+        // the abbreviation, so it both injects and swallows.
+        executeInject(st, pasteMode, r);
+        if (r.swallow) return 1; // swallow original Backspace
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
     // Phase 6: Space gets its own entry point so it can cache the just-committed
     // word for a possible restore on the very next Backspace (PHASE6.md 3).
+    // It is also where a "gõ tắt" abbreviation expands.
     if (vk == VK_SPACE) {
-        if (st.config.typingStats) recordWordCommitted(eng->display());
+        // Copy before the engine clears its buffer; only when stats are on, to
+        // keep the hot path allocation-free.
+        std::u32string typedWord;
+        if (st.config.typingStats) typedWord = eng->display();
         if (pasteMode) resetPasteBaseline();
-        eng->onSpace();
+        KeyResult r = eng->onSpace();
+        // Count what actually landed: an expansion commits the value, not the
+        // abbreviation the user typed.
+        if (st.config.typingStats)
+            recordWordCommitted(r.commit.empty() ? typedWord : r.commit);
+        executeInject(st, pasteMode, r);
+        if (r.swallow) return 1;
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
     if (isWordBreakKey(vk, shift)) {
-        if (st.config.typingStats) recordWordCommitted(eng->display());
+        std::u32string typedWord;
+        if (st.config.typingStats) typedWord = eng->display();
         if (pasteMode) resetPasteBaseline();
-        eng->onChar(0, true); // reset buffer; let the break key through
+        if (!endsWord(vk, shift)) {
+            // A caret move or cancel (arrow, Home/End, Escape, Delete): drop the
+            // buffer and touch nothing on screen.
+            eng->reset();
+            if (st.config.typingStats) recordWordCommitted(typedWord);
+            return CallNextHookEx(nullptr, nCode, wParam, lParam);
+        }
+        // Resets the buffer and lets the break key through; may expand a macro.
+        KeyResult r = eng->onChar(0, true);
+        if (st.config.typingStats)
+            recordWordCommitted(r.commit.empty() ? typedWord : r.commit);
+        executeInject(st, pasteMode, r);
+        if (r.swallow) return 1;
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
 
@@ -290,8 +378,9 @@ LRESULT CALLBACK mouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 if (st.gamingSession.state() != GamingTypingState::Idle)
                     endGamingTypingSession(GamingEndReason::EndedMouse);
                 else if (st.engine) {
-                    if (gamingAppliesTo(st.currentApp) &&
-                        isGamingPasteApp(st.currentApp))
+                    if ((gamingAppliesTo(st.currentApp) &&
+                         isGamingPasteApp(st.currentApp)) ||
+                        st.usePasteCompat)
                         resetPasteBaseline();
                     st.engine->reset();
                 }
@@ -303,8 +392,9 @@ LRESULT CALLBACK mouseProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 // scrolling chat); it only resets the composition (Phase 4 E.3).
                 AppState& st = state();
                 if (st.engine) {
-                    if (gamingAppliesTo(st.currentApp) &&
-                        isGamingPasteApp(st.currentApp))
+                    if ((gamingAppliesTo(st.currentApp) &&
+                         isGamingPasteApp(st.currentApp)) ||
+                        st.usePasteCompat)
                         resetPasteBaseline();
                     st.engine->reset();
                 }

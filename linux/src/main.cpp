@@ -9,6 +9,7 @@
 // IBus main loop. Invoked by the daemon as `ibus-engine-vietki --ibus`.
 #include <ibus.h>
 
+#include <cstdio>
 #include <cstring>
 
 #include "engine_ibus.h"
@@ -29,7 +30,7 @@ IBusComponent* buildComponent() {
     IBusComponent* component = ibus_component_new(
         kBusName,
         "VietKi",
-        "0.6.1",
+        "0.6.2",
         "GPL",
         "VietKi",
         "https://github.com/",
@@ -52,9 +53,21 @@ IBusComponent* buildComponent() {
 
 int main(int argc, char** argv) {
     bool byIBus = false;
-    for (int i = 1; i < argc; ++i)
+    for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--ibus") == 0 || std::strcmp(argv[i], "-i") == 0)
             byIBus = true;
+        if (std::strcmp(argv[i], "--help") == 0 ||
+            std::strcmp(argv[i], "-h") == 0) {
+            std::printf(
+                "VietKi — bộ gõ tiếng Việt (engine IBus)\n\n"
+                "Dùng: ibus-engine-vietki [tuỳ chọn]\n\n"
+                "  --ibus, -i   được ibus-daemon gọi; chỉ giữ tên trên bus\n"
+                "  --help, -h   in trợ giúp này\n\n"
+                "Không tham số: tự đăng ký component với daemon (dùng khi dev).\n"
+                "Cấu hình: ~/.config/vietki/config.ini, gõ tắt: macro.txt.\n");
+            return 0;
+        }
+    }
 
     ibus_init();
 

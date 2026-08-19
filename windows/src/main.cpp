@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <string>
 
+#include "heatmap.h"
 #include "resource.h"
 #include "typing_stats.h"
 
@@ -175,6 +176,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_DESTROY:
             saveTypingStats(); // message thread, safe point for the one disk write
+            saveKeyHeatmap();
             PostQuitMessage(0);
             return 0;
         default:
@@ -190,18 +192,34 @@ bool isExcludedMember(const std::wstring& app) {
     return listContains(g_state.config.excludedProcesses, app);
 }
 
+// Build the engine Config from the app config plus the resolved per-app state.
+// Fields are assigned by name deliberately: Config has grown several trailing
+// options, and positional aggregate init silently defaults whatever it omits —
+// which is how a new option ends up ignoring the user's setting.
+Config engineConfig(bool modeVN) {
+    Config c;
+    c.method = g_state.config.method;
+    c.tone = g_state.config.tone;
+    c.enabled = modeVN;
+    c.spellCheck = g_state.config.spellCheck;
+    c.lockWordAfterCancel = g_state.config.lockWordAfterCancel;
+    c.restoreAfterSpace = g_state.config.restoreAfterSpace;
+    c.fixWholeWord = g_state.config.fixWholeWord;
+    // "Gõ tắt" stays off in a Gaming App: an expansion in the middle of a match
+    // is a surprise the player cannot afford, and game chat boxes are the least
+    // forgiving place to rewrite text.
+    c.macroEnabled =
+        g_state.config.macroEnabled && !gamingAppliesTo(g_state.currentApp);
+    return c;
+}
+
 // Push the resolved mode to the engine (which resets its buffer) and repaint the
 // tray icon. Call this after anything that can change the resolved state.
 void applyResolvedState() {
     g_state.currentModeVN = resolveModeVN();
     g_state.currentIcon = resolveIcon();
     if (g_state.engine)
-        g_state.engine->setConfig(Config{g_state.config.method, g_state.config.tone,
-                                         g_state.currentModeVN,
-                                         g_state.config.spellCheck,
-                                         g_state.config.lockWordAfterCancel,
-                                         g_state.config.restoreAfterSpace,
-                                         g_state.config.fixWholeWord});
+        g_state.engine->setConfig(engineConfig(g_state.currentModeVN));
     // Phase 5.1 E: keep the per-game paste session (clipboard snapshot) warm from
     // the moment the trigger arms — not just once Vietnamese goes active — so the
     // first text key only does a lightweight write + Ctrl+V instead of also taking
@@ -211,7 +229,12 @@ void applyResolvedState() {
                                 isGamingPasteApp(g_state.currentApp);
     const bool gamingSessionLive =
         g_state.gamingSession.state() != GamingTypingState::Idle;
-    if (gamingPasteCtx && (g_state.currentModeVN || gamingSessionLive))
+    // A paste-compat app (modern web editor) keeps a paste session warm whenever
+    // Vietnamese is active for it — same clipboard save/restore lifecycle as a
+    // gaming paste app during a live session.
+    const bool pasteCompatCtx = g_state.usePasteCompat && g_state.currentModeVN;
+    if ((gamingPasteCtx && (g_state.currentModeVN || gamingSessionLive)) ||
+        pasteCompatCtx)
         beginPasteSession();
     else
         endPasteSession();
@@ -257,6 +280,10 @@ void refreshForegroundApp() {
                             _wcsicmp(name.c_str(), L"msedge.exe") == 0;
     if (g_state.omniboxDetect) updateOmniboxFocus();
     else clearOmniboxFocus();
+    // Modern web-app compatibility: apply diacritics via the clipboard-paste path
+    // for apps that corrupt synthetic keystroke edits (applyResolvedState warms the
+    // paste session below when Vietnamese is active for this app).
+    g_state.usePasteCompat = isPasteCompatApp(name);
     applyResolvedState(); // also resets the engine for the new focus (guide 3.7)
     // Phase 5 G.2: announce entering a game under the temporary-trigger policy.
     if (prev != name && gamingAppliesTo(name) &&
@@ -305,6 +332,10 @@ bool isGamingApp(const std::wstring& app) {
 
 bool isGamingPasteApp(const std::wstring& app) {
     return listContains(g_state.config.gamingPasteProcesses, app);
+}
+
+bool isPasteCompatApp(const std::wstring& app) {
+    return listContains(g_state.config.pasteCompatProcesses, app);
 }
 
 bool gamingAppliesTo(const std::wstring& app) {
@@ -443,9 +474,10 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     // task while non-elevated is left for the Settings dialog to fix as admin.
     reconcileAutostart(st.config);
 
-    static Engine engine(Config{st.config.method, st.config.tone, st.config.enabled,
-                                st.config.spellCheck, st.config.lockWordAfterCancel,
-                                st.config.restoreAfterSpace, st.config.fixWholeWord});
+    static Engine engine(engineConfig(st.config.enabled));
+    // "Gõ tắt": the table is read once here. The Settings window reloads it after
+    // an edit; the engine only ever reads what it is handed.
+    engine.setMacros(loadMacros());
     st.engine = &engine;
 
     // Resolve the "TaskbarCreated" broadcast so wndProc can re-add the tray icon

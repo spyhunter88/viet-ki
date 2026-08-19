@@ -119,8 +119,6 @@ void sendBackspaces(int count) {
     CFRelease(src);
 }
 
-bool injectResultPaste(int backspaces, const std::u32string& commit);
-
 void killFlushTimer() {
     g_flushTimerId++;
     g_flushTimerArmed = false;
@@ -170,6 +168,8 @@ bool beginPasteSession() {
     return true;
 }
 
+} // namespace
+
 bool injectResultPaste(int backspaces, const std::u32string& commit) {
     if (!g_pasteSession && !beginPasteSession()) return false;
     if (!commit.empty() && !openAndSetClipboard(commit)) return false;
@@ -179,8 +179,6 @@ bool injectResultPaste(int backspaces, const std::u32string& commit) {
     sendPasteShortcut();
     return true;
 }
-
-} // namespace
 
 bool pasteHandleKey(const std::u32string& display, bool transform) {
     if (!g_pasteSession) return false;

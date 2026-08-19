@@ -11,45 +11,34 @@
 
 #include <glib.h>
 
+#include <sys/stat.h>
+
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 
+#include "config_ini.h"
 #include "vietki/engine.h"
+#include "vietki/macro.h"
 
 using vietki::Config;
 using vietki::Engine;
+using vietki::KeyResult;
 using vietki::Method;
-using vietki::TonePlacement;
+using vietki::PreeditBackspace;
+namespace linuxcfg = vietki::linuxcfg;
 
 // ---------------------------------------------------------------------------
-// Config: read/write ~/.config/vietki/config.ini. On Linux only the general
-// typing options apply (PHASE4.1 §4); the hotkey/exclusion/gaming keys used by
-// the Windows/macOS shells are ignored. We accept [General] (canonical) as well
-// as the legacy [Caidat]/[Settings] section names for compatibility.
+// Config: locate and read/write ~/.config/vietki/config.ini. The text format
+// itself lives in config_ini.h/.cpp, which is free of IBus/GLib so it can be
+// unit-tested on any platform; this section only resolves the path and moves
+// bytes. On Linux only the general typing options apply (PHASE4.1 §4); the
+// hotkey/exclusion/gaming keys used by the Windows/macOS shells are ignored.
 // ---------------------------------------------------------------------------
 namespace {
-
-std::string trim(std::string s) {
-    size_t a = 0, b = s.size();
-    while (a < b && (unsigned char)s[a] <= ' ') ++a;
-    while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
-    return s.substr(a, b - a);
-}
-
-std::string lower(std::string s) {
-    for (char& c : s)
-        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    return s;
-}
-
-bool parseBool(const std::string& v, bool def) {
-    std::string s = lower(trim(v));
-    if (s == "1" || s == "true" || s == "yes" || s == "on") return true;
-    if (s == "0" || s == "false" || s == "no" || s == "off") return false;
-    return def;
-}
 
 std::string configDir() {
     const char* xdg = std::getenv("XDG_CONFIG_HOME");
@@ -60,69 +49,94 @@ std::string configDir() {
 
 std::string configPath() { return configDir() + "/config.ini"; }
 
-Config loadCoreConfig() {
-    Config cfg; // defaults: Telex, Modern, enabled, spellCheck on
-    std::ifstream in(configPath(), std::ios::binary);
-    if (!in) return cfg;
+// "Gõ tắt" table. Its own file, not a section of config.ini: the table is
+// hand-edited and shared between users, while saveCoreConfig() rewrites the whole
+// of config.ini whenever a panel setting changes.
+std::string macroPath() { return configDir() + "/macro.txt"; }
 
-    std::string line, section;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        std::string raw = trim(line);
-        if (raw.empty() || raw[0] == ';' || raw[0] == '#') continue;
-        if (raw.front() == '[' && raw.back() == ']') {
-            section = lower(trim(raw.substr(1, raw.size() - 2)));
-            continue;
-        }
-        size_t eq = raw.find('=');
-        if (eq == std::string::npos) continue;
-        std::string key = lower(trim(raw.substr(0, eq)));
-        std::string value = trim(raw.substr(eq + 1));
-        // Strip a trailing inline comment and surrounding quotes.
-        for (size_t i = 0; i < value.size(); ++i)
-            if (value[i] == ';' || value[i] == '#') { value = trim(value.substr(0, i)); break; }
-        if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
-            value = value.substr(1, value.size() - 2);
-
-        const bool general =
-            section == "general" || section == "caidat" || section == "settings";
-        if (!general) continue; // ignore Linux-irrelevant sections
-
-        if (key == "method") {
-            std::string v = lower(value);
-            cfg.method = (v == "vni")  ? Method::VNI
-                       : (v == "viqr") ? Method::VIQR
-                                       : Method::Telex;
-        } else if (key == "tone") {
-            cfg.tone = (lower(value) == "old") ? TonePlacement::Old
-                                               : TonePlacement::Modern;
-        } else if (key == "spellcheck") {
-            cfg.spellCheck = parseBool(value, cfg.spellCheck);
-        } else if (key == "enabled") {
-            cfg.enabled = parseBool(value, cfg.enabled);
-        } else if (key == "lockwordaftercancel") {
-            cfg.lockWordAfterCancel = parseBool(value, cfg.lockWordAfterCancel);
-        } else if (key == "restoreafterspace" || key == "restore_after_space") {
-            cfg.restoreAfterSpace = parseBool(value, cfg.restoreAfterSpace);
-        }
-    }
-    return cfg;
+std::shared_ptr<const vietki::MacroTable> loadMacros() {
+    auto table = std::make_shared<vietki::MacroTable>();
+    std::ifstream in(macroPath(), std::ios::binary);
+    if (!in) return table; // no file yet: an empty table, so nothing expands
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    *table = vietki::parseMacroFile(buf.str());
+    return table;
 }
 
+// Cached table, shared by every engine instance (IBus may build one per input
+// context) so the file is parsed once rather than per context.
+std::shared_ptr<const vietki::MacroTable> g_macros;
+bool g_macrosLoaded = false;
+time_t g_macroMtime = 0;
+off_t g_macroSize = -1;
+
+// Re-read macro.txt when it changes on disk.
+//
+// Linux has no Settings window, so the table is edited in a text editor. Polling
+// the file's timestamp on focus changes means the edit takes effect the next time
+// the user switches app, instead of requiring `ibus restart`. Cost is one stat()
+// per focus change, which is human-scale, not hot-path.
+//
+// mtime alone is not enough — an editor can save twice within the same second —
+// so the size is part of the signature too. st_mtime and st_size are the two
+// fields available without any feature macros; nanosecond precision would need
+// st_mtim, which is not exposed under a strict -std=c++17.
+std::shared_ptr<const vietki::MacroTable> currentMacros() {
+    struct stat st = {};
+    const bool present = ::stat(macroPath().c_str(), &st) == 0;
+    const time_t mtime = present ? st.st_mtime : 0;
+    const off_t size = present ? st.st_size : -1;
+
+    if (g_macrosLoaded && mtime == g_macroMtime && size == g_macroSize)
+        return g_macros;
+
+    g_macros = loadMacros();
+    g_macrosLoaded = true;
+    g_macroMtime = mtime;
+    g_macroSize = size;
+    return g_macros;
+}
+
+Config loadCoreConfig() {
+    std::ifstream in(configPath(), std::ios::binary);
+    if (!in) return Config{}; // no file yet: defaults (Telex, Modern, spellCheck)
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    return linuxcfg::parseConfigIni(buf.str());
+}
+
+// Persist every field the Linux shell owns. Writing a temporary file and then
+// renaming it over the target keeps the config atomic: truncating the live file
+// in place means a crash mid-write leaves the user with an empty config and all
+// settings silently back to defaults. rename(2) within one directory cannot
+// produce a half-written file.
 void saveCoreConfig(const Config& cfg) {
-    g_mkdir_with_parents(configDir().c_str(), 0700);
-    std::ostringstream out;
-    out << "; VietKi (Linux/IBus) configuration.\n"
-        << "; Only [General] applies on Linux; Việt/Anh switching is done by\n"
-        << "; changing the IBus input source (Super+Space), not by a hotkey.\n\n"
-        << "[General]\n"
-        << "method=" << (cfg.method == Method::VNI ? "VNI"
-                        : cfg.method == Method::VIQR ? "VIQR" : "Telex") << "\n"
-        << "tone=" << (cfg.tone == TonePlacement::Old ? "Old" : "Modern") << "\n"
-        << "spellCheck=" << (cfg.spellCheck ? "true" : "false") << "\n"
-        << "enabled=" << (cfg.enabled ? "true" : "false") << "\n";
-    std::ofstream f(configPath(), std::ios::binary | std::ios::trunc);
-    f << out.str();
+    const std::string dir = configDir();
+    g_mkdir_with_parents(dir.c_str(), 0700);
+    const std::string target = configPath();
+    const std::string tmp = target + ".tmp";
+
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            g_warning("VietKi: cannot write %s; settings not saved.", tmp.c_str());
+            return; // leave the existing config untouched
+        }
+        f << linuxcfg::serializeConfigIni(cfg);
+        f.flush();
+        if (!f) { // disk full, quota, ...
+            g_warning("VietKi: failed writing %s; settings not saved.", tmp.c_str());
+            f.close();
+            std::remove(tmp.c_str());
+            return;
+        }
+    } // close before renaming
+
+    if (std::rename(tmp.c_str(), target.c_str()) != 0) {
+        g_warning("VietKi: cannot replace %s; settings not saved.", target.c_str());
+        std::remove(tmp.c_str());
+    }
 }
 
 // UTF-32 (core) -> newly allocated UTF-8 (IBus). Caller g_free()s the result.
@@ -176,30 +190,58 @@ void updatePreedit(IBusVietKiEngine* self) {
     g_free(utf8);
 }
 
-// Commit whatever is being composed (if anything) and clear the composition.
-void commitAndReset(IBusVietKiEngine* self) {
-    IBusEngine* engine = IBUS_ENGINE(self);
-    const std::u32string& pre = self->core->preedit();
-    if (!pre.empty()) {
-        gchar* utf8 = toUtf8(pre);
-        IBusText* text = ibus_text_new_from_string(utf8);
-        ibus_engine_commit_text(engine, text);
-        g_free(utf8);
-    }
-    self->core->reset();
-    ibus_engine_hide_preedit_text(engine);
+// Commit text to the application. A no-op for an empty string, so callers can
+// pass an optional commit without checking first.
+void commitText(IBusVietKiEngine* self, const std::u32string& s) {
+    if (s.empty()) return;
+    gchar* utf8 = toUtf8(s);
+    IBusText* text = ibus_text_new_from_string(utf8);
+    ibus_engine_commit_text(IBUS_ENGINE(self), text);
+    g_free(utf8);
 }
 
-// Preedit-model Backspace: drop the last raw key and replay the buffer so the
-// composed display shrinks one keystroke at a time. Returns TRUE if consumed.
-gboolean handleBackspace(IBusVietKiEngine* self) {
-    if (self->core->preedit().empty()) return FALSE; // nothing composing
-    std::u32string raw = self->core->rawBuffer();     // copy before reset
-    if (raw.empty()) return FALSE;
-    raw.pop_back();
+// Commit whatever is being composed (if anything) and clear the composition.
+// Used for context breaks that are not word ends: focus loss, a Ctrl/Alt chord,
+// an IME reset, a caret move. Never expands a "gõ tắt" abbreviation — rewriting
+// the word underneath an arrow key or a focus change would be a surprise.
+void commitAndReset(IBusVietKiEngine* self) {
+    commitText(self, self->core->preedit());
     self->core->reset();
-    for (char32_t ch : raw) self->core->onChar(ch, false);
-    updatePreedit(self);
+    ibus_engine_hide_preedit_text(IBUS_ENGINE(self));
+}
+
+// A word-break key finished the word: commit it, then let the key through.
+//
+// This is also where "gõ tắt" expands, and the preedit model makes that cheap:
+// the composed text is not in the application yet, so there is nothing to delete
+// and KeyResult::backspaces is irrelevant — committing the expansion *instead of*
+// the preedit is the whole operation. The hook shells have to backspace over what
+// they already typed; here we simply commit different text.
+void commitWordBreak(IBusVietKiEngine* self) {
+    const std::u32string typed = self->core->preedit(); // copy: onChar clears it
+    const KeyResult r = self->core->onChar(0, /*isWordBreak=*/true);
+    commitText(self, r.commit.empty() ? typed : r.commit);
+    ibus_engine_hide_preedit_text(IBUS_ENGINE(self));
+}
+
+// Preedit-model Backspace: delete the last *glyph* of the composition.
+//
+// The core's onBackspace() must not be used here. Two of its branches clear the
+// buffer and return swallow=false so the application deletes the glyph itself —
+// correct for the Windows/macOS hook shells, where the text is already in the
+// app, but destructive here: our text lives in the preedit, so a forwarded
+// Backspace would delete previously committed text instead. onBackspacePreedit()
+// keeps the deletion on our side and hands back glyphs to commit when the
+// whole-word fix is off for this word (see PreeditBackspace in engine.h).
+//
+// This also replaces the old behaviour of popping one entry off the raw keystroke
+// buffer and replaying it, which shrank the display by a keystroke rather than by
+// a glyph ("ải" + Backspace showed "ai" instead of "ả").
+gboolean handleBackspace(IBusVietKiEngine* self) {
+    PreeditBackspace r = self->core->onBackspacePreedit();
+    if (!r.handled) return FALSE; // nothing composing: the app deletes its own text
+    commitText(self, r.commit);   // empty in the common case
+    updatePreedit(self);          // renders the shortened composition, or hides it
     return TRUE;
 }
 
@@ -247,6 +289,9 @@ void buildProperties(IBusVietKiEngine* self) {
 static gboolean ibus_vietki_engine_process_key_event(IBusEngine* engine,
                                                       guint keyval, guint keycode,
                                                       guint modifiers) {
+    // The hardware keycode is only useful for a per-key tally, and this shell has
+    // no heat map: it belongs next to a settings UI, which an IBus engine has not
+    // got. Composition is driven entirely by keyval.
     (void)keycode;
     IBusVietKiEngine* self = reinterpret_cast<IBusVietKiEngine*>(engine);
 
@@ -269,13 +314,23 @@ static gboolean ibus_vietki_engine_process_key_event(IBusEngine* engine,
         return handleBackspace(self);
     }
 
-    // 4. Word-break / navigation keys: commit the preedit, then pass through.
+    // 4a. Keys that finish a word — text follows them, so a "gõ tắt"
+    //     abbreviation may expand. Commit, then pass the key through.
     switch (keyval) {
         case IBUS_KEY_space:
         case IBUS_KEY_Return:
         case IBUS_KEY_KP_Enter:
         case IBUS_KEY_Tab:
         case IBUS_KEY_ISO_Left_Tab:
+            commitWordBreak(self);
+            return FALSE;
+        default:
+            break;
+    }
+
+    // 4b. Keys that only move the caret or cancel: the composition ends, but
+    //     nothing is rewritten.
+    switch (keyval) {
         case IBUS_KEY_Escape:
         case IBUS_KEY_Left:  case IBUS_KEY_Right:
         case IBUS_KEY_Up:    case IBUS_KEY_Down:
@@ -294,8 +349,8 @@ static gboolean ibus_vietki_engine_process_key_event(IBusEngine* engine,
         commitAndReset(self);
         return FALSE;
     }
-    if (!isComposeChar(c)) {       // punctuation/symbol: end the word.
-        commitAndReset(self);
+    if (!isComposeChar(c)) {       // punctuation/symbol: the word ends here.
+        commitWordBreak(self);
         return FALSE;
     }
 
@@ -308,6 +363,9 @@ static gboolean ibus_vietki_engine_process_key_event(IBusEngine* engine,
 static void ibus_vietki_engine_focus_in(IBusEngine* engine) {
     IBusVietKiEngine* self = reinterpret_cast<IBusVietKiEngine*>(engine);
     self->core->reset();
+    // Pick up an edited macro.txt here rather than only at startup, so changing
+    // the table does not need `ibus restart`.
+    self->core->setMacros(currentMacros());
     registerProperties(self);
     ibus_engine_hide_preedit_text(engine);
 }
@@ -323,6 +381,9 @@ static void ibus_vietki_engine_reset(IBusEngine* engine) {
 static void ibus_vietki_engine_enable(IBusEngine* engine) {
     IBusVietKiEngine* self = reinterpret_cast<IBusVietKiEngine*>(engine);
     self->core->reset();
+    // Switching the input source away and back also re-reads the table, which is
+    // the quickest way for a user to apply an edit deliberately.
+    self->core->setMacros(currentMacros());
     registerProperties(self);
 }
 
@@ -366,6 +427,8 @@ static void ibus_vietki_engine_property_activate(IBusEngine* engine,
 // --- construction / teardown ----------------------------------------------
 static void ibus_vietki_engine_init(IBusVietKiEngine* self) {
     self->core = new Engine(loadCoreConfig());
+    // Shared cache; re-checked on every focus change (see currentMacros()).
+    self->core->setMacros(currentMacros());
     self->props = nullptr;
     self->prop_vn = self->prop_telex = self->prop_vni = nullptr;
     buildProperties(self);

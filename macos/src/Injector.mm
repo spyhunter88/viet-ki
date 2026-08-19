@@ -64,7 +64,31 @@ void sendUnicode(const std::u32string& text) {
 
 } // namespace
 
-void injectResult(int backspaces, const std::u32string& commit) {
+void injectResult(int backspaces, const std::u32string& commit, bool useSelectionReplace) {
+    if (backspaces <= 0 && commit.empty()) return;
+
+    if (useSelectionReplace && backspaces > 0) {
+        CGEventSourceRef src = sharedSource();
+        for (int i = 0; i < backspaces; ++i) {
+            CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_LeftArrow, true);
+            CGEventSetFlags(down, kCGEventFlagMaskShift);
+            CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_LeftArrow, false);
+            CGEventSetFlags(up, kCGEventFlagMaskShift);
+            
+            postTagged(down);
+            postTagged(up);
+            
+            CFRelease(down);
+            CFRelease(up);
+        }
+        if (commit.empty()) {
+            sendBackspace();
+        } else {
+            sendUnicode(commit);
+        }
+        return;
+    }
+
     for (int i = 0; i < backspaces; ++i) sendBackspace();
     sendUnicode(commit);
 }

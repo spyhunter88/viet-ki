@@ -5,6 +5,7 @@
 // previews the target process, then stages it until the user explicitly clicks
 // "Thêm". The dialog keeps edits as a draft until "Lưu" is pressed.
 #include "app.h"
+#include "heatmap.h"
 #include "typing_stats.h"
 
 #include <commctrl.h>
@@ -27,13 +28,17 @@ typedef enum {
 } DWM_WINDOW_CORNER_PREFERENCE;
 #endif
 
+#include <commdlg.h> // "Gõ tắt" import/export file dialogs
 #include <shellapi.h>
 #include <uxtheme.h>
 #include <vssym32.h>
 
 #include <cwctype>
 #include <algorithm>
+#include <fstream>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "resource.h"
@@ -50,7 +55,7 @@ namespace {
 bool g_picking = false;
 HBRUSH g_tabPageBrush = nullptr;
 COLORREF g_tabPageColor = RGB(255, 255, 255);
-HWND g_tabPages[5] = {};
+HWND g_tabPages[6] = {};
 HWND g_highlight = nullptr;
 HCURSOR g_crossCursor = nullptr;
 HWND g_tooltip = nullptr;
@@ -66,6 +71,10 @@ std::vector<std::wstring> g_draftGaming;
 std::vector<std::wstring> g_draftGamingPaste;
 bool g_refreshingGamingList = false;
 TriggerBinding g_draftTrigger;
+// "Gõ tắt" draft. Held as an ordered key/value list rather than a MacroTable so
+// ListView indices stay stable while editing; converted to a MacroTable on save.
+// Keys are already lower-cased (that is how the table stores them).
+std::vector<std::pair<std::wstring, std::wstring>> g_draftMacros;
 int g_pickTarget = IDC_CROSSHAIR; // which crosshair started the current pick
 // DPI the dialog's controls are currently laid out for (see WM_DPICHANGED);
 // g_dlgFont is the font we created for that DPI, owned by us (must delete).
@@ -238,6 +247,15 @@ bool isTabPageTextControl(int id) {
         case IDC_GRP_STATS_SUMMARY:
         case IDC_STATS_SUMMARY:
         case IDC_GRP_STATS_WORDS:
+        case IDC_GRP_MACRO_TOGGLE:
+        case IDC_CHECK_MACRO:
+        case IDC_HELP_MACRO:
+        case IDC_DESC_MACRO:
+        case IDC_GRP_MACRO_LIST:
+        case IDC_MACRO_PATH:
+        case IDC_CHECK_HEATMAP:
+        case IDC_HELP_HEATMAP:
+        case IDC_DESC_HEATMAP:
             return true;
         default:
             return false;
@@ -291,8 +309,8 @@ void addTooltip(HWND dlg, int controlId, const wchar_t* text) {
 
 void closeHelp(); // fwd: defined with the popover, used on tab change
 
-constexpr int kTabCount = 5;
-constexpr int kStatsTabIndex = 4;
+constexpr int kTabCount = 6;
+constexpr int kStatsTabIndex = 5;
 
 void refreshStatsDisplay(HWND dlg); // fwd: populated from typingStatsSnapshot()
 
@@ -330,8 +348,10 @@ void initTabs(HWND dlg) {
     TabCtrl_InsertItem(tab, 2, &item);
     item.pszText = const_cast<wchar_t*>(L"Chơi game");
     TabCtrl_InsertItem(tab, 3, &item);
-    item.pszText = const_cast<wchar_t*>(L"Thống kê");
+    item.pszText = const_cast<wchar_t*>(L"Gõ tắt");
     TabCtrl_InsertItem(tab, 4, &item);
+    item.pszText = const_cast<wchar_t*>(L"Thống kê");
+    TabCtrl_InsertItem(tab, 5, &item);
 
     RECT pageRect;
     GetClientRect(tab, &pageRect);
@@ -341,6 +361,7 @@ void initTabs(HWND dlg) {
         IDD_SETTINGS_HOTKEYS,
         IDD_SETTINGS_SYSTEM,
         IDD_SETTINGS_GAMING,
+        IDD_SETTINGS_MACRO,
         IDD_SETTINGS_STATS,
     };
     for (int i = 0; i < kTabCount; ++i) {
@@ -468,6 +489,10 @@ void updateActionButtons(HWND dlg) {
     EnableWindow(GetDlgItem(dlg, IDC_BTN_REMOVE), sel >= 0);
     int gsel = ListView_GetNextItem(GetDlgItem(dlg, IDC_LIST_GAMING), -1, LVNI_SELECTED);
     EnableWindow(GetDlgItem(dlg, IDC_BTN_GAMING_REMOVE), gsel >= 0);
+    // "Gõ tắt": Sửa/Xoá only make sense with a row selected.
+    int msel = ListView_GetNextItem(GetDlgItem(dlg, IDC_LIST_MACRO), -1, LVNI_SELECTED);
+    EnableWindow(GetDlgItem(dlg, IDC_BTN_MACRO_EDIT), msel >= 0);
+    EnableWindow(GetDlgItem(dlg, IDC_BTN_MACRO_REMOVE), msel >= 0);
     ShowWindow(GetDlgItem(dlg, IDC_DIRTY_MARK), g_dirty ? SW_SHOW : SW_HIDE);
 }
 
@@ -906,6 +931,47 @@ const HelpLine kTypingStatsLines[] = {
 const HelpDoc kTypingStatsDoc = {L"Thống kê gõ phím", kTypingStatsLines,
                                  ARRAYSIZE(kTypingStatsLines)};
 
+// "Gõ tắt" (macro expansion).
+const HelpLine kMacroLines[] = {
+    {L"Gõ một khoá ngắn rồi kết thúc từ, VietKi thay bằng nội dung dài:", false,
+     false},
+    {L"vk␣  →  vũ khí", true, false},
+    {L"Bung khi kết thúc từ — dấu cách, dấu câu, Tab hoặc Enter — nên gõ “vk” giữa "
+     L"một từ dài hơn (“vkontakte”) thì không bung.", false, true},
+    {L"Bấm Backspace ngay sau khi bung để lấy lại khoá cũ:", false, true},
+    {L"vũ khí␣  →  Backspace  →  vk", true, false},
+    {L"Khoá không phân biệt hoa/thường, nhưng cách bạn gõ khoá quyết định chữ hoa "
+     L"của kết quả:", false, true},
+    {L"vk → vũ khí     Vk → Vũ khí     VK → VŨ KHÍ", true, false},
+    {L"Khoá có thể viết theo chữ nhìn thấy hoặc theo phím thô — “đc=được” và "
+     L"“ddc=được” đều chạy.", false, true},
+    {L"Bảng lưu trong tệp macro.txt cạnh VietKi.exe, sửa tay được. Dùng Nhập/Xuất "
+     L"tệp để chia sẻ hoặc mang từ bộ gõ khác sang.", false, true},
+    {L"Không áp dụng trong app đang ở chế độ tiếng Anh (V-) và trong app thuộc "
+     L"danh sách Chơi game.", false, true},
+};
+const HelpDoc kMacroDoc = {L"Gõ tắt", kMacroLines, ARRAYSIZE(kMacroLines)};
+
+// Keyboard heat map.
+const HelpLine kHeatmapLines[] = {
+    {L"Đếm số lần bạn bấm từng phím, rồi vẽ thành bàn phím tô màu theo tần suất — "
+     L"xem ngón nào phải làm việc nhiều nhất.", false, false},
+    {L"Dữ liệu lưu riêng trong tệp heatmap.dat cạnh VietKi.exe, tách khỏi "
+     L"typing_stats.dat. Xoá bên nào cũng không ảnh hưởng bên kia.", false, true},
+    {L"Chỉ lưu con số mỗi phím, không lưu thứ tự bấm nên không dựng lại được nội "
+     L"dung bạn đã gõ. Không gửi đi đâu.", false, true},
+    {L"Không đếm Shift/Ctrl/Alt và không đếm phím tắt (vd Ctrl+C), nên bảng phản "
+     L"ánh đúng phần gõ chữ.", false, true},
+    {L"Chỉ đếm phím bạn tự bấm. Backspace và chữ mới do VietKi tự gửi khi thay chữ "
+     L"tiếng Việt không được tính, nên số Backspace ở đây đúng bằng số lần bạn bấm "
+     L"Backspace.", false, true},
+    {L"Giữ một phím cho nó tự lặp chỉ tính một lần bấm — nếu không, mỗi lần giữ "
+     L"Backspace để xoá một từ sẽ làm Backspace nhảy lên thành phím nhiều nhất.",
+     false, true},
+};
+const HelpDoc kHeatmapDoc = {L"Bản đồ nhiệt bàn phím", kHeatmapLines,
+                             ARRAYSIZE(kHeatmapLines)};
+
 // Map an ⓘ icon control to its help document. Returns nullptr if the id is not a
 // help icon. Every ⓘ icon must be listed here (UI_GUIDELINES.md).
 const HelpDoc* helpDocFor(int iconId) {
@@ -921,6 +987,8 @@ const HelpDoc* helpDocFor(int iconId) {
         case IDC_HELP_OVERRIDE_HOTKEY: return &kOverrideHotkeyDoc;
         case IDC_HELP_AUTOCOMPLETE: return &kAutocompleteDoc;
         case IDC_HELP_TYPINGSTATS: return &kTypingStatsDoc;
+        case IDC_HELP_MACRO: return &kMacroDoc;
+        case IDC_HELP_HEATMAP: return &kHeatmapDoc;
         default: return nullptr;
     }
 }
@@ -987,6 +1055,7 @@ void applyHelpIconFont(HWND dlg) {
     if (!g_helpIconFont) return;
     for (int helpId : {IDC_HELP_SPELLCHECK, IDC_HELP_LOCKCANCEL,
                        IDC_HELP_RESTOREAFTERSPACE, IDC_HELP_TYPINGSTATS,
+                       IDC_HELP_MACRO, IDC_HELP_HEATMAP,
                        IDC_HELP_OVERRIDE_HOTKEY, IDC_HELP_AUTOCOMPLETE,
                        IDC_HELP_GAMING_TOGGLE, IDC_HELP_GAMING_TEMP,
                        IDC_HELP_GAMING_SOUND, IDC_HELP_GAMING_OVERLAY,
@@ -1298,6 +1367,377 @@ void initGamingList(HWND dlg) {
     ListView_InsertColumn(list, 1, &col);
 }
 
+// --- "Gõ tắt" tab ----------------------------------------------------------
+//
+// UTF-16 <-> UTF-32 for the list and the edit boxes. Vietnamese NFC is entirely
+// in the BMP, so this only matters if someone puts an emoji in a value — which
+// should still survive a round trip rather than being mangled.
+std::wstring u32ToWide(const std::u32string& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (char32_t c : s) {
+        if (c <= 0xFFFF) {
+            out.push_back((wchar_t)c);
+        } else {
+            const char32_t v = c - 0x10000;
+            out.push_back((wchar_t)(0xD800 + (v >> 10)));
+            out.push_back((wchar_t)(0xDC00 + (v & 0x3FF)));
+        }
+    }
+    return out;
+}
+
+std::u32string wideToU32(const std::wstring& s) {
+    std::u32string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        const wchar_t c = s[i];
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.size() && s[i + 1] >= 0xDC00 &&
+            s[i + 1] <= 0xDFFF) {
+            out.push_back(0x10000 + (((char32_t)(c - 0xD800) << 10) |
+                                     (char32_t)(s[i + 1] - 0xDC00)));
+            ++i;
+        } else {
+            out.push_back((char32_t)c);
+        }
+    }
+    return out;
+}
+
+// Build a MacroTable from the draft. add() enforces the table's own rules
+// (lower-cased keys, no whitespace in a key, no empty value), so this is also
+// where a nonsense row silently drops out.
+vietki::MacroTable macroTableFromDraft() {
+    vietki::MacroTable table;
+    for (const auto& kv : g_draftMacros)
+        table.add(wideToU32(kv.first), wideToU32(kv.second));
+    return table;
+}
+
+void setDraftFromMacroTable(const vietki::MacroTable& table) {
+    g_draftMacros.clear();
+    for (const auto& kv : table.entries())
+        g_draftMacros.emplace_back(u32ToWide(kv.first), u32ToWide(kv.second));
+}
+
+int selectedMacroIndex(HWND dlg) {
+    HWND list = GetDlgItem(dlg, IDC_LIST_MACRO); // searches the tab pages too
+    if (!list) return -1;
+    return ListView_GetNextItem(list, -1, LVNI_SELECTED);
+}
+
+void initMacroList(HWND dlg) {
+    HWND list = GetDlgItem(dlg, IDC_LIST_MACRO);
+    SetWindowTheme(list, L"Explorer", nullptr);
+    ListView_SetExtendedListViewStyle(
+        list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+    LVCOLUMNW col = {};
+    col.mask = LVCF_TEXT | LVCF_WIDTH;
+    col.pszText = const_cast<wchar_t*>(L"Khoá");
+    col.cx = 78;
+    ListView_InsertColumn(list, 0, &col);
+    col.pszText = const_cast<wchar_t*>(L"Nội dung thay thế");
+    col.cx = 206;
+    ListView_InsertColumn(list, 1, &col);
+    SetDlgItemTextW(dlg, IDC_MACRO_PATH,
+                    (L"Tệp: " + macroPath()).c_str());
+}
+
+void refreshMacroList(HWND dlg) {
+    HWND list = GetDlgItem(dlg, IDC_LIST_MACRO);
+    if (!list) return;
+    const int sel = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+    ListView_DeleteAllItems(list);
+    for (int i = 0; i < (int)g_draftMacros.size(); ++i) {
+        LVITEMW item = {};
+        item.mask = LVIF_TEXT;
+        item.iItem = i;
+        item.pszText = g_draftMacros[i].first.data();
+        ListView_InsertItem(list, &item);
+        ListView_SetItemText(list, i, 1, g_draftMacros[i].second.data());
+    }
+    if (sel >= 0 && sel < (int)g_draftMacros.size())
+        ListView_SetItemState(list, sel, LVIS_SELECTED | LVIS_FOCUSED,
+                              LVIS_SELECTED | LVIS_FOCUSED);
+}
+
+// The add/edit popup exchanges one entry with the caller through this struct.
+struct MacroEditData {
+    std::wstring key;
+    std::wstring value;
+    bool editing = false; // true: the key already exists and is being changed
+};
+
+INT_PTR CALLBACK macroEditProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_INITDIALOG: {
+            auto* data = reinterpret_cast<MacroEditData*>(lParam);
+            SetWindowLongPtrW(dlg, GWLP_USERDATA, (LONG_PTR)data);
+            SetWindowTextW(dlg, data->editing ? L"Sửa mục gõ tắt"
+                                              : L"Thêm mục gõ tắt");
+            SetDlgItemTextW(dlg, IDC_MACRO_KEY, data->key.c_str());
+            SetDlgItemTextW(dlg, IDC_MACRO_VALUE, data->value.c_str());
+            applyDialogIcon(dlg);
+            return TRUE;
+        }
+        case WM_COMMAND:
+            if (LOWORD(wParam) == IDOK) {
+                auto* data =
+                    reinterpret_cast<MacroEditData*>(GetWindowLongPtrW(dlg, GWLP_USERDATA));
+                wchar_t key[128] = {};
+                wchar_t value[1024] = {};
+                GetDlgItemTextW(dlg, IDC_MACRO_KEY, key, ARRAYSIZE(key));
+                GetDlgItemTextW(dlg, IDC_MACRO_VALUE, value, ARRAYSIZE(value));
+                std::wstring k = trim(key);
+                std::wstring v = trim(value);
+                if (k.empty() || v.empty()) {
+                    MessageBoxW(dlg, L"Hãy nhập cả khoá và nội dung thay thế.",
+                                L"VietKi", MB_ICONINFORMATION);
+                    return TRUE;
+                }
+                // A key with a space could never fire: the engine's buffer covers
+                // one word and a space would have ended it first. Say so instead
+                // of silently accepting a dead entry.
+                if (k.find_first_of(L" \t") != std::wstring::npos) {
+                    MessageBoxW(dlg,
+                                L"Khoá không được chứa dấu cách — nếu có, VietKi sẽ "
+                                L"không bao giờ bung được mục này.",
+                                L"VietKi", MB_ICONWARNING);
+                    return TRUE;
+                }
+                data->key = k;
+                data->value = v;
+                EndDialog(dlg, IDOK);
+                return TRUE;
+            }
+            if (LOWORD(wParam) == IDCANCEL) {
+                EndDialog(dlg, IDCANCEL);
+                return TRUE;
+            }
+            break;
+        case WM_CLOSE:
+            EndDialog(dlg, IDCANCEL);
+            return TRUE;
+        default:
+            break;
+    }
+    return FALSE;
+}
+
+// Find a draft row by key, case-insensitively (keys are stored lower-cased, but
+// the user may type any casing into the popup).
+int findMacroRow(const std::wstring& key) {
+    for (int i = 0; i < (int)g_draftMacros.size(); ++i)
+        if (_wcsicmp(g_draftMacros[i].first.c_str(), key.c_str()) == 0) return i;
+    return -1;
+}
+
+void sortMacroDraft() {
+    std::sort(g_draftMacros.begin(), g_draftMacros.end(),
+              [](const auto& a, const auto& b) {
+                  return _wcsicmp(a.first.c_str(), b.first.c_str()) < 0;
+              });
+}
+
+// Store one entry into the draft, replacing any row with the same key. `oldKey`
+// is the row being edited (empty when adding), so a rename removes the old row.
+void putMacroDraft(HWND dlg, const std::wstring& oldKey, const std::wstring& key,
+                   const std::wstring& value) {
+    std::wstring lowered = key;
+    for (auto& c : lowered) c = (wchar_t)towlower(c);
+
+    if (!oldKey.empty() && _wcsicmp(oldKey.c_str(), lowered.c_str()) != 0) {
+        const int old = findMacroRow(oldKey);
+        if (old >= 0) g_draftMacros.erase(g_draftMacros.begin() + old);
+    }
+    const int existing = findMacroRow(lowered);
+    if (existing >= 0)
+        g_draftMacros[existing].second = value;
+    else
+        g_draftMacros.emplace_back(lowered, value);
+    sortMacroDraft();
+    markDirty(dlg);
+    refreshMacroList(dlg);
+}
+
+void addMacroEntry(HWND dlg) {
+    MacroEditData data;
+    if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_MACRO_EDIT),
+                        dlg, macroEditProc, (LPARAM)&data) != IDOK)
+        return;
+    // Adding a key that already exists is an overwrite; confirm rather than
+    // silently replacing whatever was there.
+    std::wstring lowered = data.key;
+    for (auto& c : lowered) c = (wchar_t)towlower(c);
+    if (findMacroRow(lowered) >= 0 &&
+        MessageBoxW(dlg,
+                    L"Khoá này đã có trong danh sách. Thay nội dung cũ?",
+                    L"VietKi", MB_ICONQUESTION | MB_YESNO) != IDYES)
+        return;
+    putMacroDraft(dlg, L"", data.key, data.value);
+}
+
+void editMacroEntry(HWND dlg) {
+    const int sel = selectedMacroIndex(dlg);
+    if (sel < 0 || sel >= (int)g_draftMacros.size()) return;
+    MacroEditData data;
+    data.editing = true;
+    data.key = g_draftMacros[sel].first;
+    data.value = g_draftMacros[sel].second;
+    const std::wstring oldKey = data.key;
+    if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_MACRO_EDIT),
+                        dlg, macroEditProc, (LPARAM)&data) != IDOK)
+        return;
+    putMacroDraft(dlg, oldKey, data.key, data.value);
+}
+
+void removeMacroEntry(HWND dlg) {
+    const int sel = selectedMacroIndex(dlg);
+    if (sel < 0 || sel >= (int)g_draftMacros.size()) return;
+    g_draftMacros.erase(g_draftMacros.begin() + sel);
+    markDirty(dlg);
+    refreshMacroList(dlg);
+}
+
+// Import merges into the draft rather than replacing it: a shared list is
+// usually an addition to what the user already has. Duplicate keys take the
+// imported value (same rule as the file parser, where a later line wins).
+void importMacroFile(HWND dlg) {
+    wchar_t path[MAX_PATH] = {};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = dlg;
+    ofn.lpstrFilter = L"Tệp gõ tắt (*.txt)\0*.txt\0Tất cả tệp (*.*)\0*.*\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = ARRAYSIZE(path);
+    ofn.lpstrTitle = L"Nhập bảng gõ tắt";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        MessageBoxW(dlg, L"Không đọc được tệp đã chọn.", L"VietKi", MB_ICONWARNING);
+        return;
+    }
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    const vietki::MacroTable imported = vietki::parseMacroFile(buf.str());
+    if (imported.empty()) {
+        MessageBoxW(dlg,
+                    L"Tệp không có mục gõ tắt nào đọc được. Mỗi dòng cần có dạng "
+                    L"khoá=nội dung.",
+                    L"VietKi", MB_ICONINFORMATION);
+        return;
+    }
+    int added = 0, replaced = 0;
+    for (const auto& kv : imported.entries()) {
+        const std::wstring key = u32ToWide(kv.first);
+        const int existing = findMacroRow(key);
+        if (existing >= 0) {
+            g_draftMacros[existing].second = u32ToWide(kv.second);
+            ++replaced;
+        } else {
+            g_draftMacros.emplace_back(key, u32ToWide(kv.second));
+            ++added;
+        }
+    }
+    sortMacroDraft();
+    markDirty(dlg);
+    refreshMacroList(dlg);
+    wchar_t msg[192];
+    swprintf_s(msg, L"Đã nhập %d mục mới, cập nhật %d mục. Bấm Lưu để áp dụng.",
+               added, replaced);
+    MessageBoxW(dlg, msg, L"VietKi", MB_ICONINFORMATION);
+}
+
+void exportMacroFile(HWND dlg) {
+    if (g_draftMacros.empty()) {
+        MessageBoxW(dlg, L"Danh sách gõ tắt đang trống.", L"VietKi",
+                    MB_ICONINFORMATION);
+        return;
+    }
+    wchar_t path[MAX_PATH] = L"macro.txt";
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = dlg;
+    ofn.lpstrFilter = L"Tệp gõ tắt (*.txt)\0*.txt\0Tất cả tệp (*.*)\0*.*\0";
+    ofn.lpstrFile = path;
+    ofn.nMaxFile = ARRAYSIZE(path);
+    ofn.lpstrTitle = L"Xuất bảng gõ tắt";
+    ofn.lpstrDefExt = L"txt";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+    if (!GetSaveFileNameW(&ofn)) return;
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        MessageBoxW(dlg, L"Không ghi được tệp đã chọn.", L"VietKi", MB_ICONWARNING);
+        return;
+    }
+    // Exports what is on screen, including unsaved edits, so "xuất rồi gửi cho
+    // bạn" does not need a Save first.
+    out << vietki::serializeMacroFile(macroTableFromDraft());
+}
+
+// --- keyboard heat map viewer ----------------------------------------------
+//
+// Its own window: a keyboard needs more width and height than the "Thống kê" tab
+// has left, and squeezing it in would make the keys unreadable.
+INT_PTR CALLBACK heatmapProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_INITDIALOG:
+            applyDialogIcon(dlg);
+            SetDlgItemTextW(dlg, IDC_HEATMAP_SUMMARY,
+                            keyHeatmapSummary(keyHeatmapSnapshot()).c_str());
+            return TRUE;
+        case WM_DRAWITEM: {
+            auto* item = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+            if (item->CtlID != IDC_HEATMAP_CANVAS) break;
+            // Fill the panel background first: the owner-draw static gets no
+            // default paint, so anything we skip shows stale pixels.
+            HBRUSH bg = CreateSolidBrush(GetSysColor(COLOR_WINDOW));
+            FillRect(item->hDC, &item->rcItem, bg);
+            DeleteObject(bg);
+            paintKeyHeatmap(item->hDC, item->rcItem, keyHeatmapSnapshot());
+            return TRUE;
+        }
+        case WM_COMMAND:
+            switch (LOWORD(wParam)) {
+                case IDC_BTN_HEATMAP_CLEAR:
+                    if (MessageBoxW(dlg,
+                                    L"Xoá toàn bộ dữ liệu bản đồ nhiệt? Thống kê gõ "
+                                    L"phím (typing_stats.dat) không bị ảnh hưởng.",
+                                    L"VietKi",
+                                    MB_ICONQUESTION | MB_YESNO) == IDYES) {
+                        clearKeyHeatmap();
+                        SetDlgItemTextW(
+                            dlg, IDC_HEATMAP_SUMMARY,
+                            keyHeatmapSummary(keyHeatmapSnapshot()).c_str());
+                        InvalidateRect(GetDlgItem(dlg, IDC_HEATMAP_CANVAS), nullptr,
+                                       TRUE);
+                    }
+                    return TRUE;
+                case IDCANCEL:
+                case IDOK:
+                    EndDialog(dlg, IDCANCEL);
+                    return TRUE;
+                default:
+                    break;
+            }
+            break;
+        case WM_CLOSE:
+            EndDialog(dlg, IDCANCEL);
+            return TRUE;
+        default:
+            break;
+    }
+    return FALSE;
+}
+
+void showHeatmap(HWND owner) {
+    DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_HEATMAP), owner,
+                    heatmapProc, 0);
+}
+
 // Phase 6 section 7: the "Thống kê" tab's word-frequency list.
 void initStatsList(HWND dlg) {
     HWND list = GetDlgItem(dlg, IDC_LIST_TOPWORDS);
@@ -1386,7 +1826,17 @@ void populate(HWND dlg) {
                    c.fixWholeWord ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dlg, IDC_CHECK_TYPINGSTATS,
                    c.typingStats ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_CHECK_HEATMAP,
+                   c.keyHeatmap ? BST_CHECKED : BST_UNCHECKED);
     refreshStatsDisplay(dlg);
+
+    // "Gõ tắt": read the table from disk rather than from AppConfig, since it
+    // lives in its own file. Edits stay in the draft until "Lưu".
+    CheckDlgButton(dlg, IDC_CHECK_MACRO,
+                   c.macroEnabled ? BST_CHECKED : BST_UNCHECKED);
+    setDraftFromMacroTable(*loadMacros());
+    sortMacroDraft();
+    refreshMacroList(dlg);
     CheckDlgButton(dlg, IDC_CHECK_SOUND_GLOBAL,
                    c.soundOnGlobalToggle ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dlg, IDC_CHECK_SOUND_EXCLUDED,
@@ -1422,7 +1872,7 @@ void populate(HWND dlg) {
     updateTriggerWarning(dlg);
     updateGamingEnableState(dlg);
 
-    SetDlgItemTextW(dlg, IDC_ABOUT_TEXT, L"VietKi 0.6.1 — bộ gõ tiếng Việt");
+    SetDlgItemTextW(dlg, IDC_ABOUT_TEXT, L"VietKi 0.6.2 — bộ gõ tiếng Việt");
     addTooltip(dlg, IDC_CROSSHAIR,
                L"Giữ nút này, kéo/trỏ vào cửa sổ app cần loại trừ, rồi nhả.");
     // Phase 3 D.2 tooltips on the hotkey labels and capture controls.
@@ -1510,6 +1960,7 @@ void saveFromDialog(HWND dlg) {
         IsDlgButtonChecked(dlg, IDC_CHECK_RESTOREAFTERSPACE) != 0;
     c.fixWholeWord = IsDlgButtonChecked(dlg, IDC_CHECK_FIXWHOLEWORD) != 0;
     c.typingStats = IsDlgButtonChecked(dlg, IDC_CHECK_TYPINGSTATS) != 0;
+    c.keyHeatmap = IsDlgButtonChecked(dlg, IDC_CHECK_HEATMAP) != 0;
     c.soundOnGlobalToggle = IsDlgButtonChecked(dlg, IDC_CHECK_SOUND_GLOBAL) != 0;
     c.soundOnExcludedToggle =
         IsDlgButtonChecked(dlg, IDC_CHECK_SOUND_EXCLUDED) != 0;
@@ -1567,6 +2018,21 @@ void saveFromDialog(HWND dlg) {
                         L"có thể không hoạt động đúng.",
                         L"VietKi", MB_ICONWARNING);
         }
+    }
+
+    // "Gõ tắt": write macro.txt and hand the fresh table to the engine. Done
+    // before saveConfig so a write failure can be reported while the user is
+    // still looking at the tab that caused it.
+    c.macroEnabled = IsDlgButtonChecked(dlg, IDC_CHECK_MACRO) != 0;
+    {
+        auto table = std::make_shared<vietki::MacroTable>(macroTableFromDraft());
+        if (!saveMacros(*table)) {
+            MessageBoxW(dlg,
+                        L"Không ghi được tệp macro.txt. Các mục gõ tắt vừa sửa "
+                        L"sẽ mất khi khởi động lại VietKi.",
+                        L"VietKi", MB_ICONWARNING);
+        }
+        if (state().engine) state().engine->setMacros(table);
     }
 
     saveConfig(c);
@@ -1669,6 +2135,7 @@ bool confirmUnsaved(HWND dlg) {
 void closeSettings(HWND dlg) {
     if (!confirmUnsaved(dlg)) return;
     saveTypingStats(); // message thread: a safe, low-frequency point to flush
+    saveKeyHeatmap();
     DestroyWindow(dlg);
 }
 
@@ -1900,6 +2367,10 @@ INT_PTR CALLBACK dlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
                               helpIconProc, 2, IDC_HELP_RESTOREAFTERSPACE);
             SetWindowSubclass(GetDlgItem(dlg, IDC_HELP_TYPINGSTATS),
                               helpIconProc, 2, IDC_HELP_TYPINGSTATS);
+            SetWindowSubclass(GetDlgItem(dlg, IDC_HELP_MACRO), helpIconProc, 2,
+                              IDC_HELP_MACRO);
+            SetWindowSubclass(GetDlgItem(dlg, IDC_HELP_HEATMAP), helpIconProc, 2,
+                              IDC_HELP_HEATMAP);
             SetWindowSubclass(GetDlgItem(dlg, IDC_HELP_OVERRIDE_HOTKEY),
                               helpIconProc, 2, IDC_HELP_OVERRIDE_HOTKEY);
             SetWindowSubclass(GetDlgItem(dlg, IDC_HELP_AUTOCOMPLETE),
@@ -1912,6 +2383,7 @@ INT_PTR CALLBACK dlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
             applyHelpIconFont(dlg);
             updateAdminStatus(dlg);
             initGamingList(dlg);
+            initMacroList(dlg);
             initStatsList(dlg);
             // Phase 5: the gaming crosshair shares the picker proc; the trigger
             // edit captures a physical key.
@@ -1998,6 +2470,12 @@ INT_PTR CALLBACK dlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
                     refreshLists(dlg);
                     return TRUE;
                 case IDC_BTN_REMOVE: removeSelected(dlg); return TRUE;
+                case IDC_BTN_MACRO_ADD: addMacroEntry(dlg); return TRUE;
+                case IDC_BTN_MACRO_EDIT: editMacroEntry(dlg); return TRUE;
+                case IDC_BTN_MACRO_REMOVE: removeMacroEntry(dlg); return TRUE;
+                case IDC_BTN_MACRO_IMPORT: importMacroFile(dlg); return TRUE;
+                case IDC_BTN_MACRO_EXPORT: exportMacroFile(dlg); return TRUE;
+                case IDC_BTN_HEATMAP_VIEW: showHeatmap(dlg); return TRUE;
                 case IDC_BTN_GAMING_ADD:
                     addTypedName(dlg, IDC_GAMING_NAME, g_draftGaming,
                                  L"Hãy nhập tên file game (ví dụ: game.exe).");
@@ -2111,6 +2589,8 @@ INT_PTR CALLBACK dlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
                                  helpIconProc, 2);
             RemoveWindowSubclass(GetDlgItem(dlg, IDC_HELP_TYPINGSTATS),
                                  helpIconProc, 2);
+            RemoveWindowSubclass(GetDlgItem(dlg, IDC_HELP_MACRO), helpIconProc, 2);
+            RemoveWindowSubclass(GetDlgItem(dlg, IDC_HELP_HEATMAP), helpIconProc, 2);
             RemoveWindowSubclass(GetDlgItem(dlg, IDC_HELP_OVERRIDE_HOTKEY),
                                  helpIconProc, 2);
             RemoveWindowSubclass(GetDlgItem(dlg, IDC_HELP_AUTOCOMPLETE),
@@ -2124,6 +2604,7 @@ INT_PTR CALLBACK dlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_draftExcluded.clear();
             g_draftGaming.clear();
             g_draftGamingPaste.clear();
+            g_draftMacros.clear();
             g_tooltip = nullptr;
             for (HWND& page : g_tabPages) page = nullptr;
             return TRUE;

@@ -5,6 +5,7 @@
 #import <Carbon/Carbon.h>
 
 #include "app.h"
+#include "heatmap.h"
 #include "typing_stats.h"
 
 namespace vietki::mac {
@@ -16,6 +17,67 @@ CFRunLoopSourceRef g_source = nullptr;
 uint64_t g_lastMods = 0;
 bool g_masterOtherUsed = false;
 bool g_gamingTriggerDown = false;
+
+bool omniboxFocused() {
+    AXUIElementRef systemWide = AXUIElementCreateSystemWide();
+    if (!systemWide) return true;
+    
+    AXUIElementRef focusedElement = NULL;
+    bool isOmnibox = true; // default to true (if we can't query, keep legacy autocompleteFix behavior)
+    if (AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute, (CFTypeRef *)&focusedElement) == kAXErrorSuccess && focusedElement) {
+        AXUIElementRef current = focusedElement;
+        CFRetain(current);
+        while (current) {
+            CFTypeRef roleVal = NULL;
+            if (AXUIElementCopyAttributeValue(current, kAXRoleAttribute, &roleVal) == kAXErrorSuccess && roleVal) {
+                if (CFGetTypeID(roleVal) == CFStringGetTypeID()) {
+                    NSString *roleStr = (__bridge NSString *)roleVal;
+                    if ([roleStr isEqualToString:@"AXWebArea"]) {
+                        isOmnibox = false;
+                        CFRelease(roleVal);
+                        CFRelease(current);
+                        break;
+                    }
+                }
+                CFRelease(roleVal);
+            }
+            
+            AXUIElementRef parent = NULL;
+            if (AXUIElementCopyAttributeValue(current, kAXParentAttribute, (CFTypeRef *)&parent) == kAXErrorSuccess && parent) {
+                CFRelease(current);
+                current = parent; // parent is already retained by CopyAttributeValue
+            } else {
+                CFRelease(current);
+                current = NULL;
+            }
+        }
+        CFRelease(focusedElement);
+    }
+    CFRelease(systemWide);
+    return isOmnibox;
+}
+
+bool selectionReplace(const AppState& st) {
+    if (!st.useAutocompleteFix) return false;
+    // AXWebArea marks rendered web content on every browser we support (WebKit
+    // and Chromium both report it), so this one check scopes the fix to native
+    // browser chrome (the omnibox) for any app in autocompleteBundles, instead
+    // of hardcoding a Chromium-only subset that silently drifts from the config.
+    return omniboxFocused();
+}
+
+// Execute the text part of a KeyResult, if it has one.
+//
+// "Inject something" and "swallow the original key" are two independent
+// decisions. For an ordinary composed key they always coincide, but a "gõ tắt"
+// expansion has to replace the abbreviation *and* let the word-break key
+// through, so the two cannot be folded into one `if (r.swallow)` test.
+// Callers must have flushed any deferred paste (resetPasteBaseline()) first.
+void executeInject(const AppState& st, bool pasteMode, const KeyResult& r) {
+    if (r.backspaces == 0 && r.commit.empty()) return;
+    if (pasteMode && injectResultPaste(r.backspaces, r.commit)) return;
+    injectResult(r.backspaces, r.commit, selectionReplace(st));
+}
 
 bool matchesGamingTrigger(CGKeyCode kc, uint64_t flags) {
     const Hotkey& t = state().config.gamingTrigger;
@@ -135,6 +197,21 @@ bool isWordBreakKeycode(CGKeyCode kc) {
     }
 }
 
+// The subset of isWordBreakKeycode() that actually *finishes* a word: the key
+// adds text after it rather than merely moving the caret. Only these may expand
+// a "gõ tắt" abbreviation. Arrows, Home/End, Escape and Delete also end the
+// composition, but rewriting the word underneath a caret move would be a
+// surprise. (Punctuation takes the separate isPunctBreak path, which always
+// finishes a word.)
+bool endsWordKeycode(CGKeyCode kc) {
+    switch (kc) {
+        case kVK_Return: case kVK_Tab: case kVK_ANSI_KeypadEnter:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Extract the typed character for letters/digits; 0 otherwise. Punctuation is
 // reported as a word break by the caller.
 char32_t mapChar(CGEventRef ev, bool& isPunctBreak) {
@@ -231,6 +308,18 @@ CGEventRef callback(CGEventTapProxy, CGEventType type, CGEventRef event, void*) 
 
     const bool pasteMode = gamingAppliesTo(st.currentApp) && isGamingPasteApp(st.currentApp);
 
+    // Heat map: count the key now that we know it is real typing — past the
+    // kInjectMagic gate at the top of this function (so nothing VietKi sends
+    // itself is ever counted), past the key-up filter, past every hotkey, and
+    // (below) past the shortcut-chord check, so Cmd+C never shows up as having
+    // typed "C". `repeat` is excluded so press-and-hold counts once instead of
+    // once per repeat tick — otherwise holding Backspace to wipe a word made
+    // Backspace look like the busiest key on the board. One array increment.
+    if (st.config.keyHeatmap && !repeat &&
+        !(mods & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl |
+                  kCGEventFlagMaskAlternate)))
+        recordKeyPress(kc);
+
     // Editing/navigation shortcuts reset composition.
     if (mods & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl |
                 kCGEventFlagMaskAlternate)) {
@@ -243,30 +332,49 @@ CGEventRef callback(CGEventTapProxy, CGEventType type, CGEventRef event, void*) 
         if (st.config.typingStats) recordBackspace();
         if (pasteMode) resetPasteBaseline();
         KeyResult r = eng->onBackspace();
-        if (r.swallow) {
-            if (pasteMode) {
-                pasteHandleKey(eng->display(), true);
-            } else {
-                injectResult(r.backspaces, r.commit);
-            }
-            return nil; // swallow
-        }
+        // Normally nothing is injected and the app deletes the glyph itself. A
+        // "gõ tắt" undo is the exception: it rewrites the expansion back into the
+        // abbreviation, so it both injects and swallows.
+        executeInject(st, pasteMode, r);
+        if (r.swallow) return nil;
         return event;
     }
 
     // Phase 6: Space gets its own entry point so it can cache the just-committed
     // word for a possible restore on the very next Backspace (PHASE6.md 3).
+    // It is also where a "gõ tắt" abbreviation expands.
     if (kc == kVK_Space) {
-        if (st.config.typingStats) recordWordCommitted(eng->display());
+        // Copy before the engine clears its buffer; only when stats are on, to
+        // keep the hot path allocation-free.
+        std::u32string typedWord;
+        if (st.config.typingStats) typedWord = eng->display();
         if (pasteMode) resetPasteBaseline();
-        eng->onSpace();
+        KeyResult r = eng->onSpace();
+        // Count what actually landed: an expansion commits the value, not the
+        // abbreviation the user typed.
+        if (st.config.typingStats)
+            recordWordCommitted(r.commit.empty() ? typedWord : r.commit);
+        executeInject(st, pasteMode, r);
+        if (r.swallow) return nil;
         return event;
     }
 
     if (isWordBreakKeycode(kc)) {
-        if (st.config.typingStats) recordWordCommitted(eng->display());
+        std::u32string typedWord;
+        if (st.config.typingStats) typedWord = eng->display();
         if (pasteMode) resetPasteBaseline();
-        eng->onChar(0, true); // reset; let the key through
+        if (!endsWordKeycode(kc)) {
+            // A caret move or cancel: drop the buffer and touch nothing on screen.
+            eng->reset();
+            if (st.config.typingStats) recordWordCommitted(typedWord);
+            return event;
+        }
+        // Resets the buffer and lets the break key through; may expand a macro.
+        KeyResult r = eng->onChar(0, true);
+        if (st.config.typingStats)
+            recordWordCommitted(r.commit.empty() ? typedWord : r.commit);
+        executeInject(st, pasteMode, r);
+        if (r.swallow) return nil;
         return event;
     }
 
@@ -274,9 +382,14 @@ CGEventRef callback(CGEventTapProxy, CGEventType type, CGEventRef event, void*) 
     char32_t ch = mapChar(event, punctBreak);
     if (ch == 0) {
         if (punctBreak) {
-            if (st.config.typingStats) recordWordCommitted(eng->display());
+            std::u32string typedWord;
+            if (st.config.typingStats) typedWord = eng->display();
             if (pasteMode) resetPasteBaseline();
-            eng->onChar(0, true);
+            KeyResult r = eng->onChar(0, true); // may expand a macro
+            if (st.config.typingStats)
+                recordWordCommitted(r.commit.empty() ? typedWord : r.commit);
+            executeInject(st, pasteMode, r);
+            if (r.swallow) return nil;
         }
         return event;
     }
@@ -289,7 +402,7 @@ CGEventRef callback(CGEventTapProxy, CGEventType type, CGEventRef event, void*) 
         }
     } else {
         if (r.swallow) {
-            injectResult(r.backspaces, r.commit);
+            injectResult(r.backspaces, r.commit, selectionReplace(st));
             return nil; // swallow original key
         }
     }

@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
-project(VietKi LANGUAGES CXX)
+# The canonical version number. Four other places carry a copy because they are
+# read by tooling outside CMake; bump all five together (see CHANGELOG.md):
+#   windows/resources.rc  FILEVERSION / PRODUCTVERSION / the two string values
+#   windows/src/settings.cpp  the About line in the Settings footer
+#   macos/Info.plist  CFBundleVersion / CFBundleShortVersionString
+#   linux/src/main.cpp  the IBus component version
+#   build-ubuntu.sh  DEFAULT_VERSION (the .deb package version)
+project(VietKi VERSION 0.6.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,6 +26,8 @@ add_library(vietki_core STATIC
     core/src/tone_placement.cpp
     core/src/syllable.cpp
     core/src/gaming.cpp
+    core/src/macro.cpp
+    core/src/keycount.cpp
 )
 target_include_directories(vietki_core PUBLIC core/include)
 target_include_directories(vietki_core PRIVATE core/src)
@@ -34,9 +43,20 @@ endif()
 # ---------------------------------------------------------------------------
 if(VIETKI_BUILD_TESTS)
     enable_testing()
-    add_executable(vietki_tests tests/engine_tests.cpp tests/gaming_tests.cpp)
+    # linux/src/config_ini.cpp is deliberately IBus/GLib-free so the Linux
+    # config.ini format can be tested on every platform, not only on Linux.
+    add_executable(vietki_tests
+        tests/engine_tests.cpp
+        tests/gaming_tests.cpp
+        tests/preedit_tests.cpp
+        tests/macro_tests.cpp
+        tests/engine_macro_tests.cpp
+        tests/keycount_tests.cpp
+        tests/linux_config_tests.cpp
+        linux/src/config_ini.cpp
+    )
     target_link_libraries(vietki_tests PRIVATE vietki_core)
-    target_include_directories(vietki_tests PRIVATE tests)
+    target_include_directories(vietki_tests PRIVATE tests linux/src)
     if(MSVC)
         target_compile_options(vietki_tests PRIVATE /utf-8)
     endif()
@@ -58,10 +78,11 @@ if(WIN32 AND NOT VIETKI_MACOS)
         windows/src/settings.cpp
         windows/src/overlay.cpp
         windows/src/typing_stats.cpp
+        windows/src/heatmap.cpp
         windows/resources.rc
     )
     target_link_libraries(VietKi PRIVATE vietki_core comctl32 uxtheme ole32
-        oleaut32 taskschd)
+        oleaut32 taskschd comdlg32)
     target_include_directories(VietKi PRIVATE windows/src)
     target_compile_definitions(VietKi PRIVATE UNICODE _UNICODE NOMINMAX)
     if(MSVC)
@@ -99,6 +120,7 @@ if(VIETKI_MACOS AND APPLE)
         macos/src/Settings.mm
         macos/src/PasteInject.mm
         macos/src/typing_stats.mm
+        macos/src/heatmap.cpp
         ${VIETKI_MAC_ICONS}
     )
     target_link_libraries(VietKi PRIVATE vietki_core
@@ -131,6 +153,7 @@ if(VIETKI_LINUX AND UNIX AND NOT APPLE)
     add_executable(ibus-engine-vietki
         linux/src/main.cpp
         linux/src/engine_ibus.cpp
+        linux/src/config_ini.cpp
     )
     target_include_directories(ibus-engine-vietki PRIVATE linux/src ${IBUS_INCLUDE_DIRS})
     target_link_libraries(ibus-engine-vietki PRIVATE vietki_core ${IBUS_LIBRARIES})

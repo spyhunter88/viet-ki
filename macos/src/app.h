@@ -5,11 +5,13 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "vietki/engine.h"
 #include "vietki/gaming.h"
+#include "vietki/macro.h"
 
 namespace vietki::mac {
 
@@ -36,6 +38,9 @@ struct AppConfig {
     bool spellCheck = true;         // Phase 3 E.2 spell checking
     bool lockWordAfterCancel = true; // Phase 4 C.4
     bool restoreAfterSpace = true;  // Phase 6: restore word after Space+Backspace
+    // "Gõ tắt": expand an abbreviation when the word ends ("vk" + Space ->
+    // "vũ khí"). The table lives in macro.txt next to config.ini and ships empty.
+    bool macroEnabled = true;
     bool autostart = false;
     bool autocompleteFix = true;
     bool soundOnGlobalToggle = true;    // beep when switching E <-> V globally
@@ -43,6 +48,10 @@ struct AppConfig {
     bool exclusionFeatureOn = true;       // Phase 2 D.2
     bool revertOverrideOnBlur = false;    // Phase 2 D.4
     bool typingStats = false;             // Phase 6 section 7: local-only typing stats
+    // Keyboard heat map: a per-key press tally, kept in heatmap.dat. Independent
+    // of typingStats and stored separately — one counts the words you wrote, the
+    // other the keys you pressed, so enabling either must not drag in the other.
+    bool keyHeatmap = false;
     std::string hotkey = "Ctrl+Shift";
     bool toggleVietnameseHotkeyEnabled = true;
     // Default override: Ctrl+Option+Space (kVK_Space = 49).
@@ -53,7 +62,8 @@ struct AppConfig {
     std::vector<std::string> excludedBundles = {
         "com.apple.Terminal", "com.googlecode.iterm2", "com.microsoft.VSCode"};
     std::vector<std::string> autocompleteBundles = {
-        "com.google.Chrome", "com.apple.Safari", "org.mozilla.firefox"};
+        "com.google.Chrome", "com.apple.Safari", "org.mozilla.firefox",
+        "com.microsoft.edgemac"};
 
     // Phase 5: Gaming configuration
     GamingPolicy gamingPolicy = GamingPolicy::Disabled;
@@ -85,6 +95,7 @@ struct AppState {
     // Per-app override keyed by bundle id. RAM-only, never persisted (D.2).
     std::map<std::string, Override> perAppOverride;
     GamingSession gamingSession;
+    bool useAutocompleteFix = false; // foreground app needs selection-replace
 };
 
 AppState& state();
@@ -98,7 +109,7 @@ void stopEventTap();
 bool ensureTapAlive();
 
 // Injector.mm
-void injectResult(int backspaces, const std::u32string& commit);
+void injectResult(int backspaces, const std::u32string& commit, bool useSelectionReplace = false);
 
 // main.mm helpers (also used by the menu / settings window)
 void toggleEnabled();
@@ -109,6 +120,7 @@ void toggleOverrideForCurrentApp();   // Phase 2 D.3
 void toggleExclusionFeature();        // Phase 2 D.3
 void applyResolvedState();            // push resolved mode to engine + icon
 bool isExcludedMember(const std::string& bundleId);
+bool isAutocompleteMember(const std::string& bundleId);
 void playGlobalToggleSound(bool vietnameseNow);
 void playExcludedToggleSound(bool forceVietnameseNow);
 
@@ -123,6 +135,26 @@ std::vector<std::string> defaultGamingBundles();
 
 // PasteInject.mm
 bool pasteHandleKey(const std::u32string& display, bool transform);
+// Replace the trailing `backspaces` glyphs with `commit` via the clipboard.
+// Returns false if the clipboard was unavailable so the caller can fall back to
+// the plain injector.
+bool injectResultPaste(int backspaces, const std::u32string& commit);
+
+// "Gõ tắt" table, in its own UTF-8 file next to config.ini (in main.mm). The
+// table is hand-edited and shared between users, and saveConfig() rewrites the
+// whole of config.ini on every change, so it does not belong in there.
+std::string macroPath();
+// Never returns null; a missing or unreadable file yields an empty table.
+std::shared_ptr<vietki::MacroTable> loadMacros();
+bool saveMacros(const vietki::MacroTable& table);
+
+// Where the keyboard heat map is kept (heatmap.h owns the reading and writing;
+// this lives with the other path helpers because it needs supportDir()).
+std::string keyHeatmapPath();
+
+// Build the engine Config from the app config plus the resolved per-app state.
+// Assigns by name, so a newly added Config option cannot be silently defaulted.
+Config engineConfig(bool modeVN);
 void flushPendingPaste();
 void discardPendingPaste();
 void resetPasteBaseline();

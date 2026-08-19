@@ -9,9 +9,12 @@
 // Windows and macOS shells and is unit-tested in isolation.
 #pragma once
 
+#include <memory>
 #include <string>
 
 namespace vietki {
+
+class MacroTable; // vietki/macro.h — "gõ tắt" abbreviation table
 
 enum class Method { Telex, VNI, VIQR };
 
@@ -59,6 +62,10 @@ struct Config {
     // tone marks "ảảảả") can be typed by hand. When false, both behaviours are
     // off for every word.
     bool fixWholeWord = true;
+    // "Gõ tắt": expand an abbreviation from the MacroTable when the word ends
+    // ("vk" + Space -> "vũ khí"). Has no effect until a shell supplies a table
+    // via setMacros(); the table ships empty, so nothing expands by surprise.
+    bool macroEnabled = true;
 };
 
 // Result of feeding one key to the engine, for the OS shell to execute.
@@ -68,12 +75,43 @@ struct KeyResult {
     std::u32string commit;       // UTF-32 text to type after the backspaces
 };
 
+// Result of a Backspace in a composition-model shell (IBus preedit, TSF, IMKit).
+//
+// Such a shell must not use onBackspace(): two of that function's branches
+// deliberately clear the buffer and return swallow=false so the *application*
+// deletes the glyph. That is right when the composed text already lives in the
+// app (hook + injection), and wrong when it does not — the glyph is in the
+// preedit, so the app would delete whatever precedes it, eating committed text.
+//
+// onBackspacePreedit() therefore never delegates the deletion. It either shrinks
+// the composition by one glyph and keeps composing, or (when the whole-word fix
+// is off for this word) hands the remaining glyphs back as `commit`, mirroring
+// the hook model where those glyphs leave the buffer and live in the app.
+struct PreeditBackspace {
+    // false: nothing was composing, so the key is not ours — pass it to the app.
+    bool handled = false;
+    // The new composition to render. Empty means "hide the preedit".
+    std::u32string preedit;
+    // Text to commit before clearing the composition. Empty in the common case.
+    std::u32string commit;
+};
+
 class Engine {
 public:
     explicit Engine(Config cfg);
 
     void setConfig(const Config& cfg);
     const Config& config() const { return cfg_; }
+
+    // Supply the "gõ tắt" table. The shell owns the table and the file it came
+    // from; the engine only reads it. Shared and const so a shell can swap in a
+    // freshly loaded table (the user pressed Save) while the engine keeps
+    // whatever it is holding, without copying the whole table on every settings
+    // change. Passing nullptr disables expansion.
+    void setMacros(std::shared_ptr<const MacroTable> macros) {
+        macros_ = std::move(macros);
+    }
+
 
     // ch: printable character already mapped from keycode + Shift/CapsLock,
     //     or 0 when the key is not a character (e.g. a bare modifier).
@@ -88,7 +126,12 @@ public:
 
     // The user pressed Backspace themselves: undo the last raw key, or (Phase 6)
     // restore the word just committed by Space if the cache is still valid.
+    // Hook-model shells (Windows, macOS) only — see PreeditBackspace.
     KeyResult onBackspace();
+
+    // Backspace for a composition-model shell. Deletes the last glyph of the
+    // composition without ever asking the application to delete anything.
+    PreeditBackspace onBackspacePreedit();
 
     // Clear the buffer (focus change, mouse click, word break). Also drops any
     // pending Phase 6 commit cache.
@@ -113,7 +156,23 @@ private:
     // locked or VIQR text is already literal and reconstructs to itself.
     std::u32string reconstructRaw(const std::u32string& display) const;
 
+    // "Gõ tắt" — look up the word that is ending. Tries the on-screen text first
+    // and the raw keystrokes second, so a table may be written either way
+    // ("đc=được" or "ddc=được"). On a hit, `expansion` receives the value with
+    // the typed casing projected onto it. Returns false when there is no match.
+    bool lookupMacro(std::u32string& expansion) const;
+
+    // Handle a word break: expand a macro if one matches, then clear the buffer.
+    // Shared by onChar(ch, isWordBreak=true) and onSpace().
+    KeyResult expandOnWordBreak(std::u32string key, std::u32string keyRaw,
+                                CompositionMode keyMode,
+                                const std::u32string& expansion);
+
+    // Drop the one-shot cache behind Phase 6 restore and macro undo.
+    void clearCommitCache();
+
     Config cfg_;
+    std::shared_ptr<const MacroTable> macros_; // "gõ tắt" table, owned by the shell
     std::u32string raw_;     // printable keys typed for the current syllable
     std::u32string display_; // what is currently shown on screen for this syllable
     CompositionMode mode_ = CompositionMode::Composing; // Phase 4 D
@@ -127,10 +186,16 @@ private:
 
     // Phase 6: one-shot cache of the word Space just committed, consumed by the
     // very next onBackspace() if nothing else touched the engine in between.
+    // Reused by macro undo, which stores the expansion in cachedDisplay_ and the
+    // abbreviation that produced it in cachedMacroKey_.
     bool hasCommitCache_ = false;
     std::u32string cachedRaw_;
     std::u32string cachedDisplay_;
     CompositionMode cachedMode_ = CompositionMode::Composing;
+    // True when the cache describes a macro expansion rather than a plain
+    // Space commit, so onBackspace() undoes the expansion instead of restoring.
+    bool cachedWasMacro_ = false;
+    std::u32string cachedMacroKey_; // the abbreviation, as it was on screen
 };
 
 } // namespace vietki

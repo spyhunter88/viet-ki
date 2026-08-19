@@ -19,6 +19,9 @@
 #define IDD_SETTINGS_SYSTEM 203
 #define IDD_SETTINGS_GAMING 204
 #define IDD_SETTINGS_STATS 205
+#define IDD_SETTINGS_MACRO 206
+#define IDD_MACRO_EDIT 207
+#define IDD_HEATMAP 208
 
 #define IDC_STATUS_TEXT 1000
 #define IDC_RADIO_TELEX 1001
@@ -145,3 +148,33 @@
 // across a Backspace (auto-off for a word after >1 Backspace).
 #define IDC_CHECK_FIXWHOLEWORD 1109
 #define IDC_DESC_FIXWHOLEWORD 1110
+// "Gõ tắt" (macro expansion) tab. The table itself lives in macro.txt next to
+// config.ini; this tab is a thin editor over it.
+#define IDC_GRP_MACRO_TOGGLE 1111
+#define IDC_CHECK_MACRO 1112
+#define IDC_HELP_MACRO 1113
+#define IDC_DESC_MACRO 1114
+#define IDC_GRP_MACRO_LIST 1115
+#define IDC_LIST_MACRO 1116
+#define IDC_BTN_MACRO_ADD 1117
+#define IDC_BTN_MACRO_EDIT 1118
+#define IDC_BTN_MACRO_REMOVE 1119
+#define IDC_BTN_MACRO_IMPORT 1120
+#define IDC_BTN_MACRO_EXPORT 1121
+#define IDC_MACRO_PATH 1122
+// The small "add / edit one entry" popup.
+#define IDC_MACRO_KEY_LABEL 1123
+#define IDC_MACRO_KEY 1124
+#define IDC_MACRO_VALUE_LABEL 1125
+#define IDC_MACRO_VALUE 1126
+#define IDC_MACRO_EDIT_HINT 1127
+// Keyboard heat map: a toggle on the "Thống kê" tab plus its own viewer dialog
+// (the keyboard needs more room than the tab page has left).
+#define IDC_CHECK_HEATMAP 1128
+#define IDC_HELP_HEATMAP 1129
+#define IDC_DESC_HEATMAP 1130
+#define IDC_BTN_HEATMAP_VIEW 1131
+#define IDC_HEATMAP_CANVAS 1132
+#define IDC_HEATMAP_SUMMARY 1133
+#define IDC_HEATMAP_LEGEND 1134
+#define IDC_BTN_HEATMAP_CLEAR 1135
