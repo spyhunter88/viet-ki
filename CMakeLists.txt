@@ -2,11 +2,13 @@ cmake_minimum_required(VERSION 3.20)
 # The canonical version number. Four other places carry a copy because they are
 # read by tooling outside CMake; bump all five together (see CHANGELOG.md):
 #   windows/resources.rc  FILEVERSION / PRODUCTVERSION / the two string values
-#   windows/src/settings.cpp  the About line in the Settings footer
 #   macos/Info.plist  CFBundleVersion / CFBundleShortVersionString
 #   linux/src/main.cpp  the IBus component version
 #   build-ubuntu.sh  DEFAULT_VERSION (the .deb package version)
-project(VietKi VERSION 0.6.2 LANGUAGES CXX)
+# The Settings footers no longer count: both shells now read their own number
+# back out at runtime (windows/src/update.cpp, macos/src/Update.mm), which is
+# also what the update check compares against the newest GitHub release.
+project(VietKi VERSION 0.6.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,6 +30,7 @@ add_library(vietki_core STATIC
     core/src/gaming.cpp
     core/src/macro.cpp
     core/src/keycount.cpp
+    core/src/update.cpp
 )
 target_include_directories(vietki_core PUBLIC core/include)
 target_include_directories(vietki_core PRIVATE core/src)
@@ -52,6 +55,7 @@ if(VIETKI_BUILD_TESTS)
         tests/macro_tests.cpp
         tests/engine_macro_tests.cpp
         tests/keycount_tests.cpp
+        tests/update_tests.cpp
         tests/linux_config_tests.cpp
         linux/src/config_ini.cpp
     )
@@ -79,10 +83,13 @@ if(WIN32 AND NOT VIETKI_MACOS)
         windows/src/overlay.cpp
         windows/src/typing_stats.cpp
         windows/src/heatmap.cpp
+        windows/src/update.cpp
         windows/resources.rc
     )
+    # winhttp: the update check. bcrypt: its SHA-256 verification. version: the
+    # running build reads its own number out of its version resource.
     target_link_libraries(VietKi PRIVATE vietki_core comctl32 uxtheme ole32
-        oleaut32 taskschd comdlg32)
+        oleaut32 taskschd comdlg32 winhttp bcrypt version)
     target_include_directories(VietKi PRIVATE windows/src)
     target_compile_definitions(VietKi PRIVATE UNICODE _UNICODE NOMINMAX)
     if(MSVC)
@@ -119,6 +126,7 @@ if(VIETKI_MACOS AND APPLE)
         macos/src/Injector.mm
         macos/src/Settings.mm
         macos/src/PasteInject.mm
+        macos/src/Update.mm
         macos/src/typing_stats.mm
         macos/src/heatmap.cpp
         ${VIETKI_MAC_ICONS}

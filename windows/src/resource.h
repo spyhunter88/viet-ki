@@ -22,6 +22,7 @@
 #define IDD_SETTINGS_MACRO 206
 #define IDD_MACRO_EDIT 207
 #define IDD_HEATMAP 208
+#define IDD_UPDATE 209
 
 #define IDC_STATUS_TEXT 1000
 #define IDC_RADIO_TELEX 1001
@@ -178,3 +179,17 @@
 #define IDC_HEATMAP_SUMMARY 1133
 #define IDC_HEATMAP_LEGEND 1134
 #define IDC_BTN_HEATMAP_CLEAR 1135
+// Updates: the two controls on the "Hệ thống" tab and the offer dialog itself.
+#define IDC_CHECK_UPDATE 1136
+#define IDC_HELP_UPDATE 1137
+#define IDC_BTN_UPDATE_CHECK 1138
+#define IDC_UPDATE_STATE 1139
+#define IDC_UPDATE_HEADLINE 1140
+#define IDC_UPDATE_NOTES_LABEL 1141
+#define IDC_UPDATE_NOTES 1142
+#define IDC_UPDATE_PROGRESS 1143
+#define IDC_UPDATE_STATUS 1144
+#define IDC_BTN_UPDATE_NOW 1145
+#define IDC_BTN_UPDATE_SKIP 1146
+// Footer link to the project page on GitHub.
+#define IDC_BTN_GITHUB 1147

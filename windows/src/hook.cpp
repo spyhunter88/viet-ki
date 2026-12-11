@@ -24,15 +24,30 @@ BYTE currentHotkeyMods() {
     return m;
 }
 
-// Decide whether this injection uses the Shift+Left selection-replace path
-// (needed to swallow the browser omnibox's inline autocomplete) or plain
-// Backspace. In a Chromium browser the fix is only correct in the address bar;
-// web content (Notion, Docs, plain inputs) corrupts under selection-replace, so
-// there we fall back to plain Backspace based on the UIA focus verdict.
-bool selectionReplace(const AppState& st) {
-    if (!st.useAutocompleteFix) return false;
-    if (st.omniboxDetect) return omniboxFocused();
-    return true; // non-Chromium browser (e.g. Firefox): keep legacy behavior
+// Pick how this injection expresses its deletion. Three surfaces, three answers
+// (docs/WINDOWS_INPUT_QUIRKS.md):
+//   * Chromium address bar -> Delete first, then plain Backspace. Its inline
+//     suggestion lives inside the field as selected text after the caret, and
+//     Shift+Left cannot select across it.
+//   * Chromium web content (Notion, Docs, plain inputs) -> plain Backspace;
+//     anything cleverer accumulates characters there.
+//   * Everything else in the list (modern Notepad, Firefox) -> selection-replace,
+//     which is what those surfaces were measured to need.
+InjectMode injectMode(const AppState& st) {
+    if (!st.config.autocompleteFix) return InjectMode::Plain; // master switch
+    // The address bar is deliberately NOT gated on autocompleteProcesses. UIA has
+    // already confirmed that the focused control IS the Chromium omnibox, so a
+    // second, hand-editable membership test adds no precision — it only adds a
+    // way for the fix to be silently dead. An empty "[Autocomplete]" section in
+    // config.ini did exactly that: nothing matched, so the feature was off while
+    // the checkbox still read "on", and saving wrote the empty section straight
+    // back so it could never recover.
+    if (st.omniboxDetect)
+        return omniboxFocused() ? InjectMode::DismissAutocomplete : InjectMode::Plain;
+    // Non-Chromium surfaces cannot be identified by focused control, so those
+    // stay on the explicit list (modern Notepad, Firefox).
+    if (!st.useAutocompleteFix) return InjectMode::Plain;
+    return InjectMode::SelectionReplace;
 }
 
 // Execute the text part of a KeyResult, if it has one.
@@ -46,7 +61,7 @@ bool selectionReplace(const AppState& st) {
 void executeInject(const AppState& st, bool pasteMode, const KeyResult& r) {
     if (r.backspaces == 0 && r.commit.empty()) return;
     if (pasteMode && injectResultPaste(r.backspaces, r.commit)) return;
-    injectResult(r.backspaces, r.commit, selectionReplace(st));
+    injectResult(r.backspaces, r.commit, injectMode(st));
 }
 
 bool g_overrideHeld = false;       // de-bounce auto-repeat of the override hotkey
@@ -354,7 +369,7 @@ LRESULT CALLBACK proc(int nCode, WPARAM wParam, LPARAM lParam) {
         return CallNextHookEx(nullptr, nCode, wParam, lParam);
     }
     if (r.swallow) {
-        injectResult(r.backspaces, r.commit, selectionReplace(st));
+        injectResult(r.backspaces, r.commit, injectMode(st));
         return 1; // swallow the original key
     }
     // Plain append of the typed (ASCII) key: let the OS deliver it natively.

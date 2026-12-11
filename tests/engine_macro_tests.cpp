@@ -121,15 +121,16 @@ TEST_CASE("the rest of the sentence is untouched") {
     CHECK(s.screen == U"mua vũ khí mới ");
 }
 
-TEST_CASE("a key written in Vietnamese matches even though the screen shows raw keys") {
-    // "đc" cannot be a Vietnamese syllable ("dc" is not an onset), so spell check
-    // reverts the word to the literal keys "ddc" on screen. The natural spelling
-    // in the file must still work.
+TEST_CASE("a key written in Vietnamese matches the composed abbreviation") {
+    // "đc" is not a Vietnamese syllable ("dc" is not an onset), but spell check no
+    // longer judges a vowel-less buffer (syllable.cpp), so dd->đ completes and the
+    // screen really shows "đc" — exactly how the user would write the key in
+    // macro.txt.
     auto t = table();
     t->add(U"đc", U"được");
     HookShell s(telexCfg(), t);
     s.type(U"ddc");
-    REQUIRE(s.screen == U"ddc"); // what the user actually sees while typing
+    REQUIRE(s.screen == U"đc"); // what the user actually sees while typing
     s.space();
     CHECK(s.screen == U"được ");
 }

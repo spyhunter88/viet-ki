@@ -11,7 +11,7 @@ if [ "$(uname)" != "Darwin" ]; then
 fi
 
 # --- signing identity -------------------------------------------------------
-SIGN_IDENTITY="Developer ID Application: "
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
 # --- configure + build -----------------------------------------------------
 if [ -d build-mac ]; then

@@ -229,7 +229,7 @@ void flushTo(const std::u32string& target) {
     g_committed = target;
     if (backspaces == 0 && commit.empty()) return; // already on screen
     if (!injectResultPaste(backspaces, commit))
-        injectResult(backspaces, commit, false); // ASCII still renders via Unicode
+        injectResult(backspaces, commit, InjectMode::Plain); // ASCII still renders via Unicode
 }
 
 } // namespace

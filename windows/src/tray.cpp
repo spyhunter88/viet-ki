@@ -4,6 +4,7 @@
 #include <shellapi.h>
 
 #include "resource.h"
+#include "update.h"
 
 namespace vietki::win {
 
@@ -30,6 +31,8 @@ enum {
     CMD_AUTOSTART,
     CMD_AUTOCOMPLETE,
     CMD_RUN_ADMIN,
+    CMD_CHECK_UPDATE,
+    CMD_GITHUB,
     CMD_SETTINGS,
     CMD_EXIT,
 };
@@ -181,6 +184,10 @@ void showTrayMenu(HWND owner) {
                 CMD_AUTOCOMPLETE, L"Sửa lỗi dấu gợi ý");
     AppendMenuW(m, MF_STRING, CMD_RUN_ADMIN, L"Chạy với quyền Admin");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (updateCheckInProgress() ? MF_GRAYED : 0),
+                CMD_CHECK_UPDATE, L"Kiểm tra cập nhật…");
+    AppendMenuW(m, MF_STRING, CMD_GITHUB, L"Trang GitHub…");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, CMD_SETTINGS, L"Cài đặt…");
     AppendMenuW(m, MF_STRING, CMD_EXIT, L"Thoát");
 
@@ -217,6 +224,13 @@ void showTrayMenu(HWND owner) {
                                        SW_SHOWNORMAL) > 32) {
                 PostMessageW(owner, WM_CLOSE, 0, 0);
             }
+            break;
+        }
+        case CMD_CHECK_UPDATE: startUpdateCheck(true); break;
+        case CMD_GITHUB: {
+            const std::string url = vietki::update::repoUrl();
+            ShellExecuteW(nullptr, L"open", std::wstring(url.begin(), url.end()).c_str(),
+                          nullptr, nullptr, SW_SHOWNORMAL);
             break;
         }
         case CMD_SETTINGS: openSettings(); break;

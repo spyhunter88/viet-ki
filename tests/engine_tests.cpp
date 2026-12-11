@@ -365,6 +365,41 @@ TEST_CASE("Spell check / foreign words (E.2, E.3)") {
     CHECK(telex(U"as") == U"á");         // genuine single-vowel tone still works
 }
 
+TEST_CASE("Abbreviations keep đ: spell check does not judge a vowel-less buffer") {
+    // Vietnamese acronyms routinely carry đ after another consonant. Spell check
+    // used to kill them one key early — "md" is not a prefix of any onset, so the
+    // word locked literal before the second d could become đ and "MĐ" was simply
+    // untypeable. A buffer with no nucleus yet is now always viable
+    // (core/src/syllable.cpp), which is safe because dd->đ is the only transform
+    // that can fire before a vowel exists.
+    CHECK(telex(U"mdd") == U"mđ");
+    CHECK(telex(U"MDD") == U"MĐ");
+    CHECK(telex(U"Mdd") == U"Mđ");
+    CHECK(telex(U"hddnd") == U"hđnd");   // HĐND
+    CHECK(telex(U"ddcsvn") == U"đcsvn"); // ĐCSVN
+    CHECK(telex(U"ddk") == U"đk");
+    CHECK(telex(U"ddc") == U"đc");
+
+    // The way back to the literal keys is the usual Telex escape: type the
+    // transform key once more. This is why prioritising đ is safe — the plain
+    // form stays one keystroke away, while before there was no way to reach đ.
+    CHECK(telex(U"mddd") == U"mdd");
+    CHECK(telex(U"hddd") == U"hdd");
+    CHECK(telex(U"ddd") == U"dd");
+
+    // Foreign words are still caught the moment their first vowel arrives, so
+    // deferring the verdict costs nothing: dd sitting in a coda never transforms.
+    CHECK(telex(U"address") == U"address");
+    CHECK(telex(U"add") == U"add");
+    CHECK(telex(U"odd") == U"odd");
+    CHECK(telex(U"hidden") == U"hidden");
+    CHECK(telex(U"string") == U"string");
+    // Consonant-only strings are unchanged: nothing can transform them at all.
+    CHECK(telex(U"pdf") == U"pdf");
+    CHECK(telex(U"html") == U"html");
+    CHECK(telex(U"tphcm") == U"tphcm");
+}
+
 TEST_CASE("Regression: tone and w placement") {
     CHECK(telex(U"casc") == U"các");
     CHECK(telex(U"Casc") == U"Các");

@@ -135,6 +135,18 @@ struct AppConfig {
     // Phase 5.1: beep when VietKi auto-switches Vietnamese on/off in a gaming
     // session — audible even in fullscreen, where a toast cannot show.
     bool soundOnGamingModeSwitch = false;
+
+    // --- Updates (update.h) ---------------------------------------------------
+    // Ask GitHub once a day whether a newer release exists. On by default, but
+    // it only ever *asks*: nothing is downloaded or installed without the user
+    // pressing the button in the update dialog.
+    bool updateCheck = true;
+    // Unix time of the last check that actually reached GitHub. A failed check
+    // does not update it, so a machine that was offline retries on the next run.
+    long long updateLastCheck = 0;
+    // Tag the user pressed "Bỏ qua bản này" on, e.g. "v0.6.3". Only silences
+    // that one release; a later one is offered normally.
+    std::wstring updateSkipVersion;
 };
 
 // The built-in Windows suggestion list, restored on demand (B.4). Lower-cased
@@ -237,8 +249,28 @@ void removeKeyboardHook();
 bool installMouseHook();    // Phase 4 E.3
 void removeMouseHook();
 
+// How a KeyResult's deletion is expressed to the focused control. Which one is
+// correct is a property of the target surface, measured per surface — see
+// docs/WINDOWS_INPUT_QUIRKS.md for the experiments behind these three.
+enum class InjectMode {
+    // Plain Backspace. Correct everywhere that has no inline autocomplete.
+    Plain,
+    // Select the trailing characters with Shift+Left and type over them. Needed
+    // where a plain Backspace races the following Unicode insert (modern
+    // Notepad), or where a selection is the only way to swallow an autocomplete
+    // suggestion (Firefox's address bar).
+    SelectionReplace,
+    // Press Delete first to dismiss an inline autocomplete suggestion, then use
+    // plain Backspace. The Chromium omnibox keeps its suggestion INSIDE the
+    // field as selected text sitting right after the caret, so a bare Backspace
+    // eats the suggestion instead of the character the engine meant to replace
+    // ("o" + "o" -> "oô"). Delete removes exactly that selection, and is a
+    // measured no-op when there is none.
+    DismissAutocomplete,
+};
+
 // injector.cpp — execute a KeyResult against the focused control.
-void injectResult(int backspaces, const std::u32string& commit, bool useSelectionReplace);
+void injectResult(int backspaces, const std::u32string& commit, InjectMode mode);
 void sendUnicodeString(const std::u32string& text);
 void sendBackspaces(int n);
 // Phase 5 F.4: replay one physical key press (down+up) for the double-trigger
@@ -246,8 +278,8 @@ void sendBackspaces(int n);
 void replayPhysicalKey(UINT vk, UINT scanCode);
 
 // omnibox_probe.cpp — UIA detection of a focused browser address bar. Only the
-// address bar needs the Shift+Left selection-replace fix; web content (Notion,
-// Docs, plain inputs) must use plain Backspace or it accumulates characters.
+// address bar needs InjectMode::DismissAutocomplete; web content (Notion, Docs,
+// plain inputs) must use plain Backspace or it accumulates characters.
 bool omniboxFocused();      // hot-path read of the cached verdict (no UIA)
 void updateOmniboxFocus();  // re-evaluate via UIA (message-loop thread only)
 void clearOmniboxFocus();   // reset to "not the omnibox"
@@ -336,5 +368,12 @@ constexpr UINT WM_VIETKI_TRAY = WM_APP + 1;
 // Posted to the running instance's message window by a second launch so it surfaces
 // its UI instead of the second process exiting silently.
 constexpr UINT WM_VIETKI_SHOW_SETTINGS = WM_APP + 2;
+// Posted by the update check worker when it has an answer (update.cpp). wParam is
+// non-zero when the user asked for the check; lParam owns the result.
+constexpr UINT WM_VIETKI_UPDATE_DONE = WM_APP + 3;
+
+// Timer that fires the once-a-day update check shortly after startup, so a check
+// never delays the app becoming usable (main.cpp).
+constexpr UINT_PTR kUpdateCheckTimer = 4;
 
 } // namespace vietki::win

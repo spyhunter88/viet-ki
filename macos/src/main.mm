@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "Update.h"
 #include "app.h"
 #include "heatmap.h"
 #include "typing_stats.h"
@@ -670,6 +671,17 @@ void loadConfig(AppConfig &cfg) {
         cfg.macroEnabled = parseBool(value, cfg.macroEnabled);
       else if (keyLower == "keyheatmap" || keyLower == "key_heatmap")
         cfg.keyHeatmap = parseBool(value, cfg.keyHeatmap);
+      else if (keyLower == "updatecheck" || keyLower == "update_check")
+        cfg.updateCheck = parseBool(value, cfg.updateCheck);
+      else if (keyLower == "updatelastcheck" || keyLower == "update_last_check") {
+        // Unix timestamps outlive int; parse wide and ignore anything unreadable.
+        try {
+          cfg.updateLastCheck = std::stoll(value);
+        } catch (...) {
+        }
+      } else if (keyLower == "updateskipversion" ||
+                 keyLower == "update_skip_version")
+        cfg.updateSkipVersion = value;
       else if (keyLower == "autostart")
         cfg.autostart = parseBool(value, cfg.autostart);
       else if (keyLower == "autocompletefix")
@@ -786,6 +798,12 @@ void saveConfig(const AppConfig &cfg) {
   // Local-only keyboard heat map (per-key press tally). Kept in heatmap.dat,
   // separate from typing_stats.dat; never sent anywhere.
   out << "key_heatmap=" << boolText(cfg.keyHeatmap) << "\n";
+  // Ask GitHub once a day whether a newer release exists. The only network
+  // call VietKi makes; it carries nothing but the request itself, and macOS
+  // only ever opens the download page, never installs by itself.
+  out << "update_check=" << boolText(cfg.updateCheck) << "\n";
+  out << "update_last_check=" << cfg.updateLastCheck << "\n";
+  out << "update_skip_version=" << cfg.updateSkipVersion << "\n";
   out << "autostart=" << boolText(cfg.autostart) << "\n";
   out << "autocompleteFix=" << boolText(cfg.autocompleteFix) << "\n";
   out << "soundOnGlobalToggle=" << boolText(cfg.soundOnGlobalToggle) << "\n";
@@ -994,6 +1012,28 @@ static IconState resolveIcon() {
   [menu addItem:old];
   [menu addItem:[NSMenuItem separatorItem]];
 
+  NSMenuItem *checkUpdate =
+      [[NSMenuItem alloc] initWithTitle:@"Kiểm tra cập nhật…"
+                                 action:@selector(onCheckUpdate)
+                          keyEquivalent:@""];
+  checkUpdate.target = self;
+  [menu addItem:checkUpdate];
+
+  NSMenuItem *autoUpdate =
+      [[NSMenuItem alloc] initWithTitle:@"Tự kiểm tra mỗi ngày"
+                                 action:@selector(onToggleAutoUpdate)
+                          keyEquivalent:@""];
+  autoUpdate.target = self;
+  autoUpdate.state = c.updateCheck ? NSControlStateValueOn : NSControlStateValueOff;
+  [menu addItem:autoUpdate];
+
+  NSMenuItem *github = [[NSMenuItem alloc] initWithTitle:@"Trang GitHub…"
+                                                  action:@selector(onOpenGithub)
+                                           keyEquivalent:@""];
+  github.target = self;
+  [menu addItem:github];
+  [menu addItem:[NSMenuItem separatorItem]];
+
   NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:@"Cài đặt…"
                                                     action:@selector(onSettings)
                                              keyEquivalent:@","];
@@ -1017,6 +1057,19 @@ static IconState resolveIcon() {
   refreshSettingsWindow();
 }
 
+- (void)onCheckUpdate {
+  startUpdateCheck(/*userInitiated=*/true);
+  [self rebuildMenu];   // grey the item out while the request is in flight
+}
+- (void)onToggleAutoUpdate {
+  AppConfig &c = state().config;
+  c.updateCheck = !c.updateCheck;
+  saveConfig(c);
+  [self rebuildMenu];
+}
+- (void)onOpenGithub {
+  openRepoPage();
+}
 - (void)onToggle {
   toggleEnabled();
 }
@@ -1113,6 +1166,13 @@ static IconState resolveIcon() {
         @"Accessibility và Input Monitoring, bật VietKi, rồi mở lại.";
     [a runModal];
   }
+
+  // Ask about updates a few seconds in, never on the path to the app becoming
+  // usable — and late enough that a laptop waking with the lid has its network.
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   vietki::mac::maybeStartDailyUpdateCheck();
+                 });
 
   // macOS Tahoe (26) can silently disable the CGEventTap — after sleep/wake,
   // under load, or when TCC re-evaluates code identity — without ever firing

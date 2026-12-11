@@ -119,6 +119,20 @@ Parts parse(const std::vector<Unit>& units) {
 bool isSyllableViable(const std::vector<Unit>& units) {
     Parts p = parse(units);
     if (p.doubleNucleus) return false;
+    // A buffer with no vowel yet is nothing but an onset still being typed, so we
+    // do not judge it against kOnsets here. Doing so used to kill an abbreviation
+    // one key before its transform landed: "mdd" was Invalid already at "md" (no
+    // Vietnamese onset starts with "md"), the engine locked the word literal, and
+    // the second d could never become đ — "MĐ", "HĐND", "TĐ", "đc" were simply
+    // untypeable with spell check on (see PHASE6.md "Viết tắt có đ").
+    //
+    // Deferring the verdict until a nucleus exists costs no protection for
+    // foreign words, because dd->đ is the ONLY transform that can fire on a
+    // vowel-less buffer (a tone key needs hasVowel(), and 'w' creates its own
+    // vowel). Everything else is still caught the moment the first vowel arrives:
+    // "string" locks at "stri", "address" at "ad". And an intentional literal "dd"
+    // keeps the usual Telex escape — type the key a third time ("mddd" -> "mdd").
+    if (p.nucleus.empty()) return true;
     if (!isPrefixOfAny(p.onset, kOnsets)) return false;
     if (!isPrefixOfAny(p.nucleus, kNuclei)) return false;
     if (!p.coda.empty()) {

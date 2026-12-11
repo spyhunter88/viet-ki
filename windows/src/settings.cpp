@@ -7,6 +7,7 @@
 #include "app.h"
 #include "heatmap.h"
 #include "typing_stats.h"
+#include "update.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
@@ -256,6 +257,9 @@ bool isTabPageTextControl(int id) {
         case IDC_CHECK_HEATMAP:
         case IDC_HELP_HEATMAP:
         case IDC_DESC_HEATMAP:
+        case IDC_CHECK_UPDATE:
+        case IDC_HELP_UPDATE:
+        case IDC_UPDATE_STATE:
             return true;
         default:
             return false;
@@ -972,6 +976,24 @@ const HelpLine kHeatmapLines[] = {
 const HelpDoc kHeatmapDoc = {L"Bản đồ nhiệt bàn phím", kHeatmapLines,
                              ARRAYSIZE(kHeatmapLines)};
 
+// Updates.
+const HelpLine kUpdateLines[] = {
+    {L"Mỗi ngày một lần, VietKi hỏi GitHub xem đã có bản mới chưa. Đây là kết nối "
+     L"mạng duy nhất của VietKi.", false, false},
+    {L"Yêu cầu này không kèm theo thứ gì của bạn — không có nội dung gõ, không có "
+     L"danh sách app, không có mã máy. Chỉ là một lần hỏi “bản mới nhất là bản "
+     L"nào”.", false, true},
+    {L"Tìm thấy bản mới thì VietKi hiện cửa sổ kèm nội dung thay đổi. Không có gì "
+     L"được tải hay cài cho đến khi bạn bấm nút.", false, true},
+    {L"Khi cài, VietKi kiểm tra mã băm SHA-256 mà GitHub công bố, đổi tên bản cũ "
+     L"thành VietKi.exe.old rồi khởi động lại bản mới. Nếu bản mới hỏng, đổi tên "
+     L"tệp .old đó về là quay lại được.", false, true},
+    {L"Tắt tuỳ chọn này là VietKi không kết nối mạng nữa; bạn vẫn bấm 'Kiểm tra "
+     L"ngay' được khi muốn.", false, true},
+};
+const HelpDoc kUpdateDoc = {L"Tự kiểm tra bản cập nhật", kUpdateLines,
+                            ARRAYSIZE(kUpdateLines)};
+
 // Map an ⓘ icon control to its help document. Returns nullptr if the id is not a
 // help icon. Every ⓘ icon must be listed here (UI_GUIDELINES.md).
 const HelpDoc* helpDocFor(int iconId) {
@@ -989,6 +1011,7 @@ const HelpDoc* helpDocFor(int iconId) {
         case IDC_HELP_TYPINGSTATS: return &kTypingStatsDoc;
         case IDC_HELP_MACRO: return &kMacroDoc;
         case IDC_HELP_HEATMAP: return &kHeatmapDoc;
+        case IDC_HELP_UPDATE: return &kUpdateDoc;
         default: return nullptr;
     }
 }
@@ -1779,6 +1802,57 @@ void refreshStatsDisplay(HWND dlg) {
     }
 }
 
+// --- updates ---------------------------------------------------------------
+
+// The URLs from core's update.h are ASCII by construction, so widening them
+// character by character is exact and saves pulling in a converter.
+std::wstring widenAscii(const std::string& s) {
+    return std::wstring(s.begin(), s.end());
+}
+
+void openInBrowser(const std::string& url) {
+    ShellExecuteW(nullptr, L"open", widenAscii(url).c_str(), nullptr, nullptr,
+                  SW_SHOWNORMAL);
+}
+
+// "16/08/2026 09:12" in local time, from a Unix timestamp.
+std::wstring formatCheckTime(long long unixSeconds) {
+    // Unix epoch expressed in the FILETIME epoch (1601-01-01), in 100ns ticks.
+    const long long ticks = (unixSeconds + 11644473600LL) * 10000000LL;
+    FILETIME utc;
+    utc.dwLowDateTime = (DWORD)(ticks & 0xFFFFFFFF);
+    utc.dwHighDateTime = (DWORD)(ticks >> 32);
+    FILETIME local = {};
+    SYSTEMTIME st = {};
+    if (!FileTimeToLocalFileTime(&utc, &local) || !FileTimeToSystemTime(&local, &st))
+        return L"";
+    wchar_t text[64];
+    swprintf_s(text, L"%02d/%02d/%04d %02d:%02d", st.wDay, st.wMonth, st.wYear,
+               st.wHour, st.wMinute);
+    return text;
+}
+
+// The one-line status under the update checkbox, plus the state of its button.
+// Called both when the dialog opens and when a check finishes, so the line is
+// never stale while the window is open.
+void refreshUpdateState(HWND dlg) {
+    const bool busy = updateCheckInProgress();
+    EnableWindow(GetDlgItem(dlg, IDC_BTN_UPDATE_CHECK), !busy);
+
+    std::wstring line = L"Bản đang dùng: " + runningVersionString() + L".";
+    if (busy) {
+        line += L" Đang hỏi GitHub…";
+    } else if (state().config.updateLastCheck > 0) {
+        std::wstring when = formatCheckTime(state().config.updateLastCheck);
+        if (!when.empty()) line += L" Kiểm tra gần nhất: " + when + L".";
+    } else {
+        line += L" Chưa kiểm tra lần nào.";
+    }
+    if (!state().config.updateSkipVersion.empty())
+        line += L" Đang bỏ qua bản " + state().config.updateSkipVersion + L".";
+    SetDlgItemTextW(dlg, IDC_UPDATE_STATE, line.c_str());
+}
+
 // --- dialog population -----------------------------------------------------
 
 void populate(HWND dlg) {
@@ -1828,6 +1902,9 @@ void populate(HWND dlg) {
                    c.typingStats ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(dlg, IDC_CHECK_HEATMAP,
                    c.keyHeatmap ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, IDC_CHECK_UPDATE,
+                   c.updateCheck ? BST_CHECKED : BST_UNCHECKED);
+    refreshUpdateState(dlg);
     refreshStatsDisplay(dlg);
 
     // "Gõ tắt": read the table from disk rather than from AppConfig, since it
@@ -1872,7 +1949,11 @@ void populate(HWND dlg) {
     updateTriggerWarning(dlg);
     updateGamingEnableState(dlg);
 
-    SetDlgItemTextW(dlg, IDC_ABOUT_TEXT, L"VietKi 0.6.2 — bộ gõ tiếng Việt");
+    // Read from the binary's own version resource rather than repeating the
+    // number here — one fewer place to forget when bumping (see CMakeLists.txt).
+    SetDlgItemTextW(dlg, IDC_ABOUT_TEXT,
+                    (L"VietKi " + runningVersionString() + L" — bộ gõ tiếng Việt")
+                        .c_str());
     addTooltip(dlg, IDC_CROSSHAIR,
                L"Giữ nút này, kéo/trỏ vào cửa sổ app cần loại trừ, rồi nhả.");
     // Phase 3 D.2 tooltips on the hotkey labels and capture controls.
@@ -1961,6 +2042,7 @@ void saveFromDialog(HWND dlg) {
     c.fixWholeWord = IsDlgButtonChecked(dlg, IDC_CHECK_FIXWHOLEWORD) != 0;
     c.typingStats = IsDlgButtonChecked(dlg, IDC_CHECK_TYPINGSTATS) != 0;
     c.keyHeatmap = IsDlgButtonChecked(dlg, IDC_CHECK_HEATMAP) != 0;
+    c.updateCheck = IsDlgButtonChecked(dlg, IDC_CHECK_UPDATE) != 0;
     c.soundOnGlobalToggle = IsDlgButtonChecked(dlg, IDC_CHECK_SOUND_GLOBAL) != 0;
     c.soundOnExcludedToggle =
         IsDlgButtonChecked(dlg, IDC_CHECK_SOUND_EXCLUDED) != 0;
@@ -2161,6 +2243,7 @@ bool isDirtyControl(int id, int code) {
         case IDC_CHECK_RESTOREAFTERSPACE:
         case IDC_CHECK_FIXWHOLEWORD:
         case IDC_CHECK_TYPINGSTATS:
+        case IDC_CHECK_UPDATE:
         case IDC_CHECK_SOUND_GLOBAL:
         case IDC_CHECK_SOUND_EXCLUDED:
         case IDC_CHECK_MASTER_HOTKEY:
@@ -2476,6 +2559,16 @@ INT_PTR CALLBACK dlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam) {
                 case IDC_BTN_MACRO_IMPORT: importMacroFile(dlg); return TRUE;
                 case IDC_BTN_MACRO_EXPORT: exportMacroFile(dlg); return TRUE;
                 case IDC_BTN_HEATMAP_VIEW: showHeatmap(dlg); return TRUE;
+                case IDC_BTN_GITHUB:
+                    openInBrowser(vietki::update::repoUrl());
+                    return TRUE;
+                case IDC_BTN_UPDATE_CHECK:
+                    // Deliberately independent of the checkbox and of "Lưu": the
+                    // button means "ask now", which stays available even to
+                    // someone who keeps the daily check switched off.
+                    startUpdateCheck(true);
+                    refreshUpdateState(dlg);
+                    return TRUE;
                 case IDC_BTN_GAMING_ADD:
                     addTypedName(dlg, IDC_GAMING_NAME, g_draftGaming,
                                  L"Hãy nhập tên file game (ví dụ: game.exe).");
@@ -2631,7 +2724,9 @@ void openSettings() {
 
 void refreshSettingsWindow() {
     HWND dlg = state().settingsWindow;
-    if (dlg) refreshLists(dlg);
+    if (!dlg) return;
+    refreshLists(dlg);
+    refreshUpdateState(dlg);
 }
 
 } // namespace vietki::win

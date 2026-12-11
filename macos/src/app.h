@@ -75,6 +75,16 @@ struct AppConfig {
     int gamingOverlayCorner = 3; // 0=top-left, 1=top-right, 2=bottom-left, 3=bottom-right
     bool soundOnGamingModeSwitch = true;
     bool notifyOnAutomaticModeSwitch = true;
+
+    // --- Updates (Update.h) ---------------------------------------------------
+    // Ask GitHub once a day whether a newer release exists, and say so. macOS
+    // never installs it itself — see the note at the top of Update.h.
+    bool updateCheck = true;
+    // Unix time of the last check that actually reached GitHub; a failed one
+    // does not count, so a Mac that was offline retries on the next launch.
+    long long updateLastCheck = 0;
+    // A release tag the user pressed "Bỏ qua bản này" on, e.g. "0.6.3".
+    std::string updateSkipVersion;
 };
 
 // Temporary per-session override of the typing mode for one app (Phase 2 D.2).

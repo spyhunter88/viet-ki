@@ -30,7 +30,7 @@ BUILD_DIR="${VIETKI_BUILD_DIR:-${HOME}/.cache/vietki/build-linux}"
 OUT_DIR="${SRC_DIR}/build-linux"
 PKG_ROOT="${BUILD_DIR}/pkgroot"
 PACKAGE_NAME="ibus-vietki"
-DEFAULT_VERSION="0.6.0"
+DEFAULT_VERSION="0.6.3"
 if [ -n "${VIETKI_VERSION:-}" ]; then
   VERSION="$VIETKI_VERSION"
 else

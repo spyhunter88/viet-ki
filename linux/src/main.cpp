@@ -30,7 +30,7 @@ IBusComponent* buildComponent() {
     IBusComponent* component = ibus_component_new(
         kBusName,
         "VietKi",
-        "0.6.2",
+        "0.6.3",
         "GPL",
         "VietKi",
         "https://github.com/",

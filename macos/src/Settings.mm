@@ -2,6 +2,7 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Cocoa/Cocoa.h>
 
+#include "Update.h"
 #include "app.h"
 #include "heatmap.h"
 #include "typing_stats.h"
@@ -986,7 +987,11 @@ static NSImage *appIconImage() {
   about.editable = NO;
   about.bordered = NO;
   about.drawsBackground = NO;
-  about.stringValue = @"VietKi 0.6.2 — bộ gõ tiếng Việt";
+  // Read from the bundle's own Info.plist rather than repeating the number
+  // here — one fewer place to forget when bumping (see CMakeLists.txt).
+  about.stringValue = [NSString
+      stringWithFormat:@"VietKi %s — bộ gõ tiếng Việt",
+                       vietki::mac::runningVersionString().c_str()];
   [v addSubview:about];
 }
 

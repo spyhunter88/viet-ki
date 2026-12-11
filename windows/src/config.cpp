@@ -86,6 +86,15 @@ int parseInt(const std::wstring& value, int def) {
     }
 }
 
+// Unix timestamps do not fit in an int past 2038, and update_last_check is one.
+long long parseInt64(const std::wstring& value, long long def) {
+    try {
+        return std::stoll(trim(value));
+    } catch (...) {
+        return def;
+    }
+}
+
 std::string boolText(bool value) { return value ? "true" : "false"; }
 
 std::wstring exeDir() {
@@ -404,6 +413,13 @@ void loadConfig(AppConfig& cfg) {
                 cfg.typingStats = parseBool(value, cfg.typingStats);
             else if (keyLower == L"keyheatmap" || keyLower == L"key_heatmap")
                 cfg.keyHeatmap = parseBool(value, cfg.keyHeatmap);
+            else if (keyLower == L"updatecheck" || keyLower == L"update_check")
+                cfg.updateCheck = parseBool(value, cfg.updateCheck);
+            else if (keyLower == L"updatelastcheck" || keyLower == L"update_last_check")
+                cfg.updateLastCheck = parseInt64(value, cfg.updateLastCheck);
+            else if (keyLower == L"updateskipversion" ||
+                     keyLower == L"update_skip_version")
+                cfg.updateSkipVersion = trim(value);
             else if (keyLower == L"autostart")
                 cfg.autostart = parseBool(value, cfg.autostart);
             else if (keyLower == L"autostartadmin")
@@ -537,6 +553,14 @@ void saveConfig(const AppConfig& cfg) {
     out << "; Local-only keyboard heat map (per-key press tally). Kept in\n";
     out << "; heatmap.dat, separate from typing_stats.dat; never sent anywhere.\n";
     out << "key_heatmap=" << boolText(cfg.keyHeatmap) << "\n";
+    out << "; Ask GitHub once a day whether a newer VietKi release exists. This is\n";
+    out << "; the only thing VietKi sends over the network, it carries nothing but\n";
+    out << "; the request itself, and nothing is installed without you confirming.\n";
+    out << "update_check=" << boolText(cfg.updateCheck) << "\n";
+    out << "; Unix time of the last check that reached GitHub (0 = never).\n";
+    out << "update_last_check=" << cfg.updateLastCheck << "\n";
+    out << "; A release tag you chose to skip, e.g. v0.6.3. Later ones still show.\n";
+    out << "update_skip_version=" << wideToUtf8(cfg.updateSkipVersion) << "\n";
     out << "; Start VietKi with Windows.\n";
     out << "autostart=" << boolText(cfg.autostart) << "\n";
     out << "autostartadmin=" << boolText(cfg.autostartAdmin) << "\n";

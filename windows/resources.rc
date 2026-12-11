@@ -24,6 +24,7 @@ BEGIN
     LTEXT           "★", IDC_DIRTY_MARK, 202, 272, 10, 12
     DEFPUSHBUTTON   "Lưu", IDC_BTN_SAVE, 215, 270, 50, 16
     PUSHBUTTON      "Đóng", IDC_BTN_CLOSE, 271, 270, 50, 16
+    PUSHBUTTON      "GitHub", IDC_BTN_GITHUB, 14, 290, 60, 14
     PUSHBUTTON      "Thoát ứng dụng", IDC_BTN_EXIT_APP, 215, 290, 106, 14
 END
 
@@ -79,7 +80,7 @@ IDD_SETTINGS_SYSTEM DIALOGEX 0, 0, 304, 238
 STYLE DS_CONTROL | DS_SHELLFONT | WS_CHILD
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
-    GROUPBOX        "Tuỳ chọn", IDC_GRP_OPTIONS, 4, 0, 304, 76
+    GROUPBOX        "Tuỳ chọn", IDC_GRP_OPTIONS, 4, 0, 304, 104
     AUTOCHECKBOX    "Khởi động cùng Windows", IDC_CHECK_AUTOSTART, 11, 11, 170, 10
     AUTOCHECKBOX    "Chạy quyền Administrator", IDC_CHECK_AUTOSTART_ADMIN, 20, 23, 160, 10
     AUTOCHECKBOX    "Sửa lỗi dấu gợi ý", IDC_CHECK_AUTOCOMPLETE, 11, 35, 100, 10
@@ -89,14 +90,18 @@ BEGIN
     AUTOCHECKBOX    "Âm báo khi đổi E/V", IDC_CHECK_SOUND_GLOBAL, 191, 12, 110, 10
     AUTOCHECKBOX    "Âm báo khi đổi V-/V+", IDC_CHECK_SOUND_EXCLUDED, 191, 25, 110, 10
     PUSHBUTTON      "Chạy với quyền Admin", IDC_BTN_RUNADMIN, 191, 62, 110, 13
-    GROUPBOX        "Danh sách loại trừ", IDC_GRP_EXCLUDED, 4, 80, 304, 158
-    CONTROL         "", IDC_LIST_EXCLUDED, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 11, 94, 196, 106
-    PUSHBUTTON      "Xoá dòng đã chọn", IDC_BTN_REMOVE, 213, 94, 90, 16
-    PUSHBUTTON      "⌖", IDC_CROSSHAIR, 213, 116, 42, 20, BS_PUSHBUTTON | WS_TABSTOP
-    LTEXT           "Hoặc nhập tên app:", IDC_EXCLUDED_NAME_LABEL, 213, 144, 90, 10
-    EDITTEXT        IDC_EXCLUDED_NAME, 213, 156, 90, 13, ES_AUTOHSCROLL
-    PUSHBUTTON      "Thêm tên đã nhập", IDC_BTN_EXCLUDED_ADD, 213, 178, 90, 16
-    LTEXT           "Giữ nút ngắm, trỏ vào cửa sổ app, rồi nhả để điền tên. Bấm 'Thêm tên đã nhập' để lưu.", IDC_CROSSHAIR_HINT, 11, 200, 292, 32
+    AUTOCHECKBOX    "Tự kiểm tra bản cập nhật", IDC_CHECK_UPDATE, 11, 77, 150, 10
+    LTEXT           "ⓘ", IDC_HELP_UPDATE, 163, 74, 18, 14, SS_NOTIFY | SS_CENTER
+    PUSHBUTTON      "Kiểm tra ngay", IDC_BTN_UPDATE_CHECK, 191, 76, 110, 13
+    LTEXT           "", IDC_UPDATE_STATE, 21, 91, 280, 9
+    GROUPBOX        "Danh sách loại trừ", IDC_GRP_EXCLUDED, 4, 108, 304, 130
+    CONTROL         "", IDC_LIST_EXCLUDED, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 11, 122, 196, 84
+    PUSHBUTTON      "Xoá dòng đã chọn", IDC_BTN_REMOVE, 213, 122, 90, 16
+    PUSHBUTTON      "⌖", IDC_CROSSHAIR, 213, 144, 42, 20, BS_PUSHBUTTON | WS_TABSTOP
+    LTEXT           "Hoặc nhập tên app:", IDC_EXCLUDED_NAME_LABEL, 213, 170, 90, 10
+    EDITTEXT        IDC_EXCLUDED_NAME, 213, 180, 90, 13, ES_AUTOHSCROLL
+    PUSHBUTTON      "Thêm tên đã nhập", IDC_BTN_EXCLUDED_ADD, 213, 198, 90, 16
+    LTEXT           "Giữ nút ngắm, trỏ vào cửa sổ app, rồi nhả để điền tên. Bấm 'Thêm tên đã nhập' để lưu.", IDC_CROSSHAIR_HINT, 11, 210, 292, 24
 END
 
 IDD_SETTINGS_GAMING DIALOGEX 0, 0, 304, 238
@@ -199,9 +204,26 @@ BEGIN
     PUSHBUTTON      "Huỷ", IDCANCEL, 208, 96, 50, 16
 END
 
+// The update offer. Modal, and only ever shown after the user asked to check or
+// the daily check found something — never as an interruption while typing.
+IDD_UPDATE DIALOGEX 0, 0, 300, 190
+STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "VietKi — Có bản mới"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "", IDC_UPDATE_HEADLINE, 10, 8, 280, 20
+    LTEXT           "Nội dung thay đổi:", IDC_UPDATE_NOTES_LABEL, 10, 32, 280, 9
+    EDITTEXT        IDC_UPDATE_NOTES, 10, 44, 280, 88, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP
+    CONTROL         "", IDC_UPDATE_PROGRESS, "msctls_progress32", WS_CHILD, 10, 138, 280, 8
+    LTEXT           "", IDC_UPDATE_STATUS, 10, 150, 280, 10
+    DEFPUSHBUTTON   "Cập nhật ngay", IDC_BTN_UPDATE_NOW, 10, 166, 90, 16
+    PUSHBUTTON      "Bỏ qua bản này", IDC_BTN_UPDATE_SKIP, 106, 166, 90, 16
+    PUSHBUTTON      "Để sau", IDCANCEL, 240, 166, 50, 16
+END
+
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,6,2,0
- PRODUCTVERSION 0,6,2,0
+ FILEVERSION 0,6,3,0
+ PRODUCTVERSION 0,6,3,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -214,11 +236,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "VietKi"
             VALUE "FileDescription", "VietKi Vietnamese input method"
-            VALUE "FileVersion", "0.6.2.0"
+            VALUE "FileVersion", "0.6.3.0"
             VALUE "InternalName", "VietKi"
             VALUE "OriginalFilename", "VietKi.exe"
             VALUE "ProductName", "VietKi"
-            VALUE "ProductVersion", "0.6.2.0"
+            VALUE "ProductVersion", "0.6.3.0"
         END
     END
     BLOCK "VarFileInfo"

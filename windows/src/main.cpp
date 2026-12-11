@@ -7,11 +7,13 @@
 #include <psapi.h>
 
 #include <algorithm>
+#include <ctime>
 #include <string>
 
 #include "heatmap.h"
 #include "resource.h"
 #include "typing_stats.h"
+#include "update.h"
 
 namespace vietki::win {
 
@@ -64,6 +66,24 @@ std::wstring toLower(std::wstring s) {
 bool launchedViaAutostart(const wchar_t* cmdLine) {
     if (!cmdLine || !*cmdLine) return false;
     return toLower(cmdLine).find(kAutostartArg) != std::wstring::npos;
+}
+
+// The process id in "--updated-wait <pid>", or 0 when this is an ordinary
+// launch. An update relaunch is the one case where the still-running previous
+// instance is expected, so we wait for it instead of treating it as a duplicate.
+DWORD updatedWaitPid(const wchar_t* cmdLine) {
+    if (!cmdLine || !*cmdLine) return 0;
+    std::wstring line = toLower(cmdLine);
+    size_t at = line.find(kUpdatedWaitArg);
+    if (at == std::wstring::npos) return 0;
+    at += wcslen(kUpdatedWaitArg);
+    while (at < line.size() && (line[at] == L' ' || line[at] == L'=')) ++at;
+    DWORD pid = 0;
+    while (at < line.size() && line[at] >= L'0' && line[at] <= L'9') {
+        pid = pid * 10 + (DWORD)(line[at] - L'0');
+        ++at;
+    }
+    return pid;
 }
 
 void CALLBACK focusChanged(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
@@ -135,6 +155,9 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     }
     switch (msg) {
+        case WM_VIETKI_UPDATE_DONE:
+            onUpdateCheckDone(wParam, lParam);
+            return 0;
         case WM_VIETKI_SHOW_SETTINGS:
             // A second launch asked us to surface our UI. openSettings() brings an
             // already-open window to the front, so an open window is not re-created.
@@ -168,6 +191,18 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (wParam == kPasteRestoreTimer) {
                 onPasteRestoreTimer(); // deferred original-clipboard restore
+                return 0;
+            }
+            if (wParam == kUpdateCheckTimer) {
+                // One-shot: the daily rhythm comes from updateLastCheck, not from
+                // a repeating timer, so a machine left on for a week does not
+                // build up checks.
+                KillTimer(hwnd, kUpdateCheckTimer);
+                constexpr long long kOneDay = 24 * 60 * 60;
+                const long long now = (long long)time(nullptr);
+                if (g_state.config.updateCheck &&
+                    now - g_state.config.updateLastCheck >= kOneDay)
+                    startUpdateCheck(false);
                 return 0;
             }
             return 0;
@@ -438,6 +473,18 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     // both launch mechanisms append the same flag.
     const bool autostartLaunch = launchedViaAutostart(lpCmdLine);
 
+    // An update just replaced the binary and started this process while the old
+    // one was still shutting down. Wait for it to go, or the single-instance
+    // guard below would see its mutex and quit — leaving the user with nothing
+    // running after a successful update.
+    const DWORD previousPid = updatedWaitPid(lpCmdLine);
+    if (previousPid) {
+        if (HANDLE previous = OpenProcess(SYNCHRONIZE, FALSE, previousPid)) {
+            WaitForSingleObject(previous, 10000);
+            CloseHandle(previous);
+        }
+    }
+
     // Single instance guard. When an instance is already running, a manual relaunch
     // (double-click) asks it to show its window instead of exiting silently — even
     // if the running instance is hidden in the tray, this surfaces its UI (bringing
@@ -461,12 +508,16 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     // control, list-view, and the standard themed button/edit/combo classes.
     INITCOMMONCONTROLSEX icc = {sizeof(icc),
                                 ICC_HOTKEY_CLASS | ICC_LISTVIEW_CLASSES |
-                                    ICC_TAB_CLASSES | ICC_STANDARD_CLASSES};
+                                    ICC_TAB_CLASSES | ICC_STANDARD_CLASSES |
+                                    ICC_PROGRESS_CLASS};
     InitCommonControlsEx(&icc);
     OleInitialize(nullptr);
 
     AppState& st = state();
     loadConfig(st.config);
+    // Reaching this point means the binary starts, so the copy an update renamed
+    // aside has served its purpose and the scratch directory can go.
+    cleanupAfterUpdate();
     loadTypingStats();
     // Keep both logon mechanisms in lockstep with the config: refresh the HKCU
     // Run path and ensure the elevated task matches. When launched by that task
@@ -531,7 +582,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
                                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     // Track focus moves within a window too, so the omnibox<->web-content switch
     // inside a Chromium browser re-runs the UIA address-bar check (main.cpp
-    // objectFocusChanged). Non-fatal if it fails: selectionReplace() then just
+    // objectFocusChanged). Non-fatal if it fails: injectMode() then just
     // keeps the last cached verdict.
     st.focusObjHook = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS,
                                       nullptr, objectFocusChanged, 0, 0,
@@ -540,7 +591,17 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     // Only a manual launch opens the Settings window; a logon autostart launch
     // stays in the tray. The tray icon (createTray above) remains the entry point,
     // and a later double-click surfaces the UI via the single-instance guard.
-    if (!autostartLaunch) openSettings();
+    // An update relaunch stays quiet too — the user just clicked through a dialog
+    // and does not need a second window; a tray balloon confirms it instead.
+    if (previousPid)
+        showModeNotification(L"Đã cập nhật lên VietKi " + runningVersionString());
+    else if (!autostartLaunch)
+        openSettings();
+
+    // Ask about updates a few seconds in: never on the path to the app becoming
+    // usable, and late enough that a laptop resuming from sleep has its network.
+    if (st.config.updateCheck)
+        SetTimer(st.messageWindow, kUpdateCheckTimer, 8000, nullptr);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
